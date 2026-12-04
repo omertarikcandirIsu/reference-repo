@@ -122,7 +122,12 @@ def _plot_pareto(instance_name, pareto_by_variant, output_dir):
                "DSDE + EGECS + ES": "#2a9d68"}
     for variant, points in pareto_by_variant.items():
         if points:
-            arr = np.asarray(points, dtype=float)
+            arr = np.unique(np.round(np.asarray(points, dtype=float).reshape(-1, 2), 10), axis=0)
+            keep = np.ones(len(arr), dtype=bool)
+            for i, point in enumerate(arr):
+                if np.any(np.all(arr <= point, axis=1) & np.any(arr < point, axis=1)):
+                    keep[i] = False
+            arr = arr[keep]
             ax.scatter(arr[:, 0], arr[:, 1], label=variant, s=30,
                        alpha=0.72, color=palette[variant])
     ax.set(title=f"{instance_name}: feasible Pareto fronts", xlabel="$f_1$", ylabel="$f_2$")

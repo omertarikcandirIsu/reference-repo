@@ -1,33 +1,29 @@
-# Final Benchmark Report
+# ENS001 Step 7 — Final comparison
 
-Seeds: 1–5. Budgets: 1,000 FE for 15/30 customers; 2,000 FE for 50/100 customers. FE savings = (budget − mean FE) / budget × 100. HV std is sample standard deviation.
+Instances: Ca1-2,3,15, Ca1-2,3,30. Seeds: 1, 2, 3. Budget: 2000 FE/run; population 20; CR=1.0; F=0.5. HV uses normalized objectives and reference (1,1).
 
-Total: **105 runs**, 7 instances. Early stopping overall: **20/105 (19.0%)**; among ES runs: **20/35 (57.1%)**.
+HV and FC/OC are mean ± sample standard deviation across seeds. FC/OC in each run are means over that run's unique feasible nondominated objective points. Combined fronts pool all seed fronts and reapply nondominated filtering.
 
-| Instance | Variant | Runs | HV mean ± std | FE mean (min) | FE saved (%) | Runtime mean (s) | CV=0 Pareto mean | Early stops | Early-stop rate |
-|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| Ca1-2,3,15 | DSDE | 5 | 8.45834 ± 0.1776 | 1000.0 (1000) | 0.0% | 0.668 | 245.40 | 0 | 0% |
-| Ca1-2,3,15 | DSDE + EGECS | 5 | 8.49313 ± 0.1463 | 1000.0 (1000) | 0.0% | 0.564 | 108.20 | 0 | 0% |
-| Ca1-2,3,15 | DSDE + EGECS + ES | 5 | 8.49313 ± 0.1463 | 652.8 (624) | 34.7% | 0.301 | 61.60 | 5 | 100% |
-| Cc1-2,3,15 | DSDE | 5 | 9.14004 ± 0.8797 | 1000.0 (1000) | 0.0% | 0.474 | 94.80 | 0 | 0% |
-| Cc1-2,3,15 | DSDE + EGECS | 5 | 9.47521 ± 0.7328 | 1000.0 (1000) | 0.0% | 0.464 | 10.80 | 0 | 0% |
-| Cc1-2,3,15 | DSDE + EGECS + ES | 5 | 9.26866 ± 0.7197 | 667.2 (624) | 33.3% | 0.289 | 41.60 | 5 | 100% |
-| Ca1-2,3,30 | DSDE | 5 | 9.70028 ± 0.504 | 1000.0 (1000) | 0.0% | 0.577 | 95.00 | 0 | 0% |
-| Ca1-2,3,30 | DSDE + EGECS | 5 | 9.81869 ± 0.5125 | 1000.0 (1000) | 0.0% | 0.592 | 14.00 | 0 | 0% |
-| Ca1-2,3,30 | DSDE + EGECS + ES | 5 | 9.81441 ± 0.5142 | 950.4 (864) | 5.0% | 0.559 | 29.20 | 2 | 40% |
-| Ca1-2,3,50 | DSDE | 5 | 22.58135 ± 0.7904 | 2000.0 (2000) | 0.0% | 1.579 | 135.60 | 0 | 0% |
-| Ca1-2,3,50 | DSDE + EGECS | 5 | 22.72020 ± 0.8474 | 2000.0 (2000) | 0.0% | 1.815 | 72.80 | 0 | 0% |
-| Ca1-2,3,50 | DSDE + EGECS + ES | 5 | 22.65455 ± 0.8173 | 1267.2 (1224) | 36.6% | 0.994 | 26.20 | 5 | 100% |
-| Cc1-2,3,50 | DSDE | 5 | 49.78004 ± 0.8925 | 2000.0 (2000) | 0.0% | 1.597 | 119.80 | 0 | 0% |
-| Cc1-2,3,50 | DSDE + EGECS | 5 | 52.90004 ± 1.669 | 2000.0 (2000) | 0.0% | 1.523 | 7.40 | 0 | 0% |
-| Cc1-2,3,50 | DSDE + EGECS + ES | 5 | 52.66140 ± 1.804 | 1910.4 (1584) | 4.5% | 1.464 | 18.00 | 2 | 40% |
-| Ca1-2,3,100 | DSDE | 5 | 70.01761 ± 2.358 | 2000.0 (2000) | 0.0% | 2.346 | 66.80 | 0 | 0% |
-| Ca1-2,3,100 | DSDE + EGECS | 5 | 73.07539 ± 2.045 | 2000.0 (2000) | 0.0% | 2.467 | 10.40 | 0 | 0% |
-| Ca1-2,3,100 | DSDE + EGECS + ES | 5 | 73.07539 ± 2.045 | 1988.8 (1944) | 0.6% | 2.503 | 6.60 | 1 | 20% |
-| Cc1-2,3,100 | DSDE | 5 | 124.16055 ± 1.35 | 2000.0 (2000) | 0.0% | 2.289 | 15.60 | 0 | 0% |
-| Cc1-2,3,100 | DSDE + EGECS | 5 | 132.70525 ± 2.499 | 2000.0 (2000) | 0.0% | 2.364 | 1.40 | 0 | 0% |
-| Cc1-2,3,100 | DSDE + EGECS + ES | 5 | 132.70525 ± 2.499 | 2000.0 (2000) | 0.0% | 2.347 | 1.40 | 0 | 0% |
+Local ES stops only its EGECS neighborhood walk after three unique feasible nondominated objective points. DSDE continues with its remaining FE budget, so total-budget FE savings are expected to be 0% unless the run ends early for another reason.
 
-## Large-scale comparison plots
+| Instance | Variant | Runs | HV mean ± std | FC mean ± std | OC mean ± std | Unique PF points mean (max) | Mean FE | Local ES triggers (total) | Mean runtime (s) | FE saved (%) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Ca1-2,3,15 | DSDE | 3 | 0.121594 ± 0.023533 | 25.9400 ± 0.0000 | 0.161148 ± 0.000000 | 1.00 (1) | 2000.0 | 0.00 (0) | 36.06 | 0.00% |
+| Ca1-2,3,15 | DSDE + EGECS | 3 | 0.107192 ± 0.000697 | 25.9400 ± 0.0000 | 0.161148 ± 0.000000 | 1.00 (1) | 2000.0 | 0.00 (0) | 37.38 | 0.00% |
+| Ca1-2,3,15 | DSDE + EGECS + ES | 3 | 0.107192 ± 0.000697 | 25.9400 ± 0.0000 | 0.161148 ± 0.000000 | 1.00 (1) | 2000.0 | 0.00 (0) | 36.73 | 0.00% |
+| Ca1-2,3,30 | DSDE | 3 | 0.150139 ± 0.011244 | 35.4600 ± 0.9699 | 0.272179 ± 0.007649 | 2.67 (3) | 2000.0 | 0.00 (0) | 187.21 | 0.00% |
+| Ca1-2,3,30 | DSDE + EGECS | 3 | 0.151306 ± 0.013658 | 35.4600 ± 0.9699 | 0.261564 ± 0.006836 | 2.67 (3) | 2000.0 | 0.00 (0) | 171.68 | 0.00% |
+| Ca1-2,3,30 | DSDE + EGECS + ES | 3 | 0.154252 ± 0.010975 | 34.3400 ± 0.0000 | 0.263607 ± 0.004954 | 2.00 (2) | 2000.0 | 8.00 (24) | 171.29 | 0.00% |
 
-Saved under `outputs/large_scale/`: per instance, an HV-vs-FE/runtime chart and an f1-f2 Pareto comparison.
+## Combined Pareto fronts
+
+For each instance and variant, all seed-level feasible archives were pooled, duplicate objective points were collapsed at 10 decimal places, and dominated points were removed again.
+
+- `Ca1-2,3,15`: `Ca1-2_3_15_pooled_pareto.png`, `Ca1-2_3_15_hv_fe_runtime.png` under `outputs/`.
+- `Ca1-2,3,30`: `Ca1-2_3_30_pooled_pareto.png`, `Ca1-2_3_30_hv_fe_runtime.png` under `outputs/`.
+
+Raw per-seed records, including serialized pooled-front inputs, are in `final_benchmark_runs.csv`.
+
+## Scope note
+
+The 50-customer matrix was not included: a preliminary single 50-customer DSDE run exceeded seven minutes at 2000 FE, so completing the matched 3-variant × 3-seed set was not practical in this execution.

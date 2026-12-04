@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import errno
 import json
 from pathlib import Path
 import queue
@@ -88,6 +89,10 @@ def run_live_job(instance, max_fe=400, seed=19, population_size=24,
         nonlocal sequence, last_event
         sequence += 1
         event["seq"] = sequence
+        event["variant"] = variant
+        event["seed"] = int(seed)
+        event["use_egecs"] = use_egecs
+        event["use_es"] = use_es
         _append_jsonl(event_file, event, event_lock)
         last_event = dict(event)
         if on_event is not None: on_event(event)
@@ -95,9 +100,8 @@ def run_live_job(instance, max_fe=400, seed=19, population_size=24,
     result = run_dsde(instance, population_size=population_size,
                       generations=generations, seed=seed, max_fe=max_fe,
                       use_egecs=use_egecs, use_es=use_es, on_event=emit)
-    sequence += 1
     final_event = dict(last_event)
-    final_event.update(event="complete", seq=sequence, generation=result["generations"],
+    final_event.update(event="complete", generation=result["generations"],
                        fe_used=result["FE"], max_fe=int(max_fe), hv=float(result["hv"]),
                        cv_zero_count=sum(p["CV"] == 0.0 for p in result["feasible"]))
     emit(final_event)
@@ -113,11 +117,14 @@ def make_handler(broker, status, event_path):
             if endpoint in ("/", "/index.html"):
                 body = (STATIC_DIR / "index.html").read_bytes()
                 self.send_response(200); self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+                self.send_header("Pragma", "no-cache")
                 self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
             elif endpoint == "/status":
                 with status["lock"]:
                     body = json.dumps({k: v for k, v in status.items() if k != "lock"}).encode()
                 self.send_response(200); self.send_header("Content-Type", "application/json")
+                self.send_header("Cache-Control", "no-store")
                 self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
             elif endpoint == "/history":
                 events = []
@@ -133,7 +140,7 @@ def make_handler(broker, status, event_path):
             elif endpoint == "/events":
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
-                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
                 self.send_header("Connection", "keep-alive")
                 self.send_header("Access-Control-Allow-Origin", "*")
                 self.end_headers()
@@ -155,6 +162,21 @@ def make_handler(broker, status, event_path):
             else:
                 self.send_error(404)
     return Handler
+
+
+def _raise_for_server_error(exc, port):
+    """Explain an occupied port without hiding unrelated bind failures."""
+    if exc.errno == errno.EADDRINUSE:
+        raise RuntimeError(
+            f"Live dashboard port {port} is already in use; choose another --port or use --port 0"
+        ) from exc
+    if exc.errno in (errno.EACCES, errno.EPERM):
+        raise RuntimeError(
+            "The operating system denied opening the dashboard's local network socket. "
+            "Run this command in a terminal that permits localhost servers; if the port "
+            "is restricted, use --host 127.0.0.1 --port 8766."
+        ) from exc
+    raise exc
 
 
 def serve(instance, max_fe=400, seed=19, population_size=24,
@@ -189,7 +211,15 @@ def serve(instance, max_fe=400, seed=19, population_size=24,
         finally:
             broker.finish()
 
-    server = ThreadingHTTPServer((host, port), make_handler(broker, status, event_path))
+    try:
+        server = ThreadingHTTPServer((host, port), make_handler(broker, status, event_path))
+    except OSError as exc:
+        _raise_for_server_error(exc, port)
+    event_file = Path(event_path)
+    event_file.parent.mkdir(parents=True, exist_ok=True)
+    # Clear previous-run JSONL before serving /history, so a fast page load
+    # cannot briefly render stale routes or objectives.
+    event_file.write_text("", encoding="utf-8")
     thread = threading.Thread(target=job, name="dsde-live-run", daemon=True)
     thread.start()
     url = f"http://{host}:{server.server_address[1]}/"

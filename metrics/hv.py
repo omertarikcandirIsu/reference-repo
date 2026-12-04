@@ -25,3 +25,20 @@ def hypervolume_2d(points, reference):
             area += max(0.0, ref[0] - x) * (best_y - y)
             best_y = y
     return float(area)
+
+
+def normalized_hypervolume_2d(points, upper=None):
+    """Article metric: normalize objectives to [0, 1] and use ref=(1, 1).
+
+    ``upper`` is the observed objective-wise upper bound. If omitted, it is
+    estimated from the supplied nondominated set. Lower bounds are zero, as
+    specified in Article 2 Section 5.2.1.
+    """
+    values = np.asarray(points, dtype=float).reshape(-1, 2)
+    values = values[np.all(np.isfinite(values), axis=1)]
+    if not len(values):
+        return 0.0
+    scale = np.asarray(upper if upper is not None else np.max(values, axis=0), dtype=float).reshape(2)
+    scale = np.where(scale > 0.0, scale, 1.0)
+    normalized = np.maximum(values, 0.0) / scale
+    return hypervolume_2d(normalized, (1.0, 1.0))

@@ -11,9 +11,8 @@ import hashlib
 from time import perf_counter
 import numpy as np
 
-from metrics import hypervolume_2d
+from metrics.hv import normalized_hypervolume_2d
 from problem.evaluation import POWER_C, evaluate
-from .early_stopping import ParetoEarlyStopping
 from .egecs import generate_neighbors
 
 
@@ -49,31 +48,74 @@ def _evaluate(X, instance):
             np.asarray([r["CV"] for r in results]), results)
 
 
-def _dcr(cv, generation, generations, epsilon0):
-    """Dynamic constraint relaxation used by DCR (quadratic decay to zero)."""
-    tc = max(1, int(np.ceil(0.8 * generations)))
-    if generation >= tc: return 0.0
-    return float(epsilon0 * (1.0 - generation / tc) ** 2)
+def _constraint_parts(results):
+    """Return hard (capacity/battery) and soft (time-window) CV columns."""
+    hard, soft = [], []
+    for result in results:
+        constraints = result.get("constraints", {})
+        hard.append(float(constraints.get("truck_capacity", 0.0)
+                          + constraints.get("drone_capacity", 0.0)
+                          + constraints.get("battery", 0.0)))
+        soft.append(float(constraints.get("time_window", 0.0)))
+    return np.column_stack((hard, soft)) if results else np.empty((0, 2))
 
 
-def _dominates(i, j, obj, cv, eps):
-    """DSDN-CDP: epsilon-feasibility first, then Pareto dominance."""
-    fi, fj = cv[i] <= eps, cv[j] <= eps
-    if fi and not fj: return True
-    if fj and not fi: return False
+def _niche_radius(progress, dimension, sigma):
+    """Article Eq. (50): U-shaped dynamic radius with adaptive sigma."""
+    mu = 0.5
+    if sigma <= 0:
+        # sigma starts at zero in the PlatEMO implementation; its limiting
+        # Gaussian is zero away from the midpoint (and therefore large radius).
+        gaussian = 1.0 if abs(progress-mu) < 1e-12 else 0.0
+    else:
+        gaussian = np.exp(-((progress-mu)**2)/(2.0*sigma**2))
+    return float(max(1, dimension)**(1.0/3.0) * (1.0-gaussian))
+
+
+def _dcr(cv, generation, generations, epsilon0=None):
+    """Quadratic DCR for flexible constraints only (Eq. 46 / Algorithm 1).
+
+    ``cv`` can be the initial time-window violation vector for the old API or
+    an explicit epsilon0 scalar. Hard capacity and battery constraints never
+    enter this tolerance.
+    """
+    if epsilon0 is None:
+        epsilon0 = float(np.max(np.asarray(cv, dtype=float), initial=0.0))
+    t_max = max(1, int(generations))
+    t = max(0, int(generation))
+    if t >= 0.8 * t_max:
+        return 0.0
+    return float(epsilon0 * (1.0 - t / t_max) ** 2)
+
+
+def _dominates(i, j, obj, mandatory, flexible, eps):
+    """Mandatory-first epsilon CDP, followed by objective Pareto dominance."""
+    mi, mj = mandatory[i], mandatory[j]
+    if mi > 0 or mj > 0:
+        if mi != mj:
+            return mi < mj
+        return bool(np.all(obj[i] <= obj[j]) and np.any(obj[i] < obj[j]))
+    fi, fj = flexible[i] <= eps, flexible[j] <= eps
+    if fi and not fj:
+        return True
+    if fj and not fi:
+        return False
     if not fi and not fj:
-        return cv[i] < cv[j]
+        return flexible[i] < flexible[j]
     return bool(np.all(obj[i] <= obj[j]) and np.any(obj[i] < obj[j]))
 
 
-def _fronts(obj, cv, eps):
-    n = len(cv)
+def _fronts(obj, mandatory, flexible, eps, X=None, niche_radius=np.inf):
+    """DSDN-CDP fronts: CDP dominance is active only inside N(R)."""
+    n = len(mandatory)
     dominates = [[] for _ in range(n)]
     count = np.zeros(n, dtype=int)
     for i in range(n):
         for j in range(i + 1, n):
-            if _dominates(i, j, obj, cv, eps): dominates[i].append(j); count[j] += 1
-            elif _dominates(j, i, obj, cv, eps): dominates[j].append(i); count[i] += 1
+            if X is not None and np.linalg.norm(X[i] - X[j]) >= niche_radius:
+                continue
+            if _dominates(i, j, obj, mandatory, flexible, eps): dominates[i].append(j); count[j] += 1
+            elif _dominates(j, i, obj, mandatory, flexible, eps): dominates[j].append(i); count[i] += 1
     current = np.flatnonzero(count == 0).tolist()
     result = []
     while current:
@@ -87,10 +129,16 @@ def _fronts(obj, cv, eps):
     return result
 
 
-def _select(X, obj, cv, n, eps, n_r):
+def _select(X, obj, cv, n, eps, n_r, niche_radius=np.inf, constraint_parts=None):
     """Nondominated selection with decision-space nearest-neighbor niching."""
+    cv = np.asarray(cv, dtype=float)
+    parts = np.asarray(constraint_parts if constraint_parts is not None else cv)
+    if parts.ndim == 1:
+        mandatory, flexible = np.zeros_like(parts), parts
+    else:
+        mandatory, flexible = parts[:, 0], parts[:, 1]
     chosen = []
-    for front in _fronts(obj, cv, eps):
+    for front in _fronts(obj, mandatory, flexible, eps, X, niche_radius):
         if len(chosen) + len(front) <= n:
             chosen.extend(front)
             continue
@@ -113,57 +161,77 @@ def _select(X, obj, cv, n, eps, n_r):
     return np.asarray(chosen[:n], dtype=int)
 
 
-def _offspring(X, obj, cv, eps, gen, generations, rng, cr, scale):
-    """Elite-guided hybrid DE mutations (rand/1 and current-to-elite/1).
+def _offspring(X, obj, cv, eps, gen, generations, rng, cr, scale,
+               constraint_parts=None):
+    """Two-stage elite-incentivized / elite-attracted hybrid DE.
 
-    Eq. (52) supplies the rand/1 difference vector; Eq. (53) guides part of
-    the population toward the current epsilon-feasible elite; Eq. (54) applies
-    binomial crossover and bounded reflection.
+    Elite priority ranks stimulate early exploration; the attraction share
+    and strength increase with progress before standard DE crossover.
     """
     n, dim = X.shape
-    feasible = np.flatnonzero(cv <= eps)
+    parts = np.asarray(constraint_parts if constraint_parts is not None else cv)
+    if parts.ndim == 1:
+        feasible = np.flatnonzero(parts <= eps)
+    else:
+        feasible = np.flatnonzero((parts[:, 0] <= 0.0) & (parts[:, 1] <= eps))
     pool = feasible if len(feasible) else np.arange(n)
     elite = pool[np.argmin(np.sum(obj[pool], axis=1))]
     trial = np.empty_like(X)
-    guided_rate = gen / max(1, generations)
+    progress = min(1.0, gen / max(1, generations))
+    eta = 1.0 - progress  # fraction receiving elite-incentivized mutation
+    u = 0.5 + 0.5 * progress  # dynamic incentive participation/intensity
+    beta = progress  # elite-attraction strength
+    elite_order = np.argsort(np.sum(obj[pool], axis=1), kind="stable")
+    ranked = pool[elite_order]
+    incentive_n = int(round(eta * n))
+    incentive_set = set(rng.choice(n, size=incentive_n, replace=False).tolist()) if incentive_n else set()
     for i in range(n):
         ids = rng.choice(np.delete(np.arange(n), i), size=3, replace=n-1 < 3)
         r1, r2, r3 = X[ids]
-        if rng.random() < guided_rate:
-            mutant = X[i] + scale * (X[elite] - X[i]) + scale * (r1-r2)
+        if i in incentive_set:
+            # Incentivize dimensions according to a randomly sampled elite's
+            # customer priority pattern, while preserving the DE difference.
+            guide = int(rng.choice(ranked))
+            priority = np.argsort(X[guide], kind="stable")
+            participation = rng.random(dim) < u
+            incentive = np.zeros(dim)
+            if dim:
+                incentive[priority] = np.linspace(1.0, 0.0, dim, endpoint=False)
+            mutant = r1 + scale * (r2-r3) + scale * u * participation * incentive * (X[guide]-X[i])
         else:
-            mutant = r1 + scale * (r2-r3)
+            mutant = X[i] + beta * (X[elite]-X[i]) + scale * (r1-r2)
         mask = rng.random(dim) < cr
         mask[rng.integers(dim)] = True
         trial[i] = np.where(mask, mutant, X[i])
     # Reflection preserves variation at the [0,1] random-key bounds.
     trial = np.mod(trial, 2.0)
-    return np.where(trial <= 1.0, trial, 2.0-trial)
+    return np.clip(trial, 0.0, 1.0)
 
 
 def _live_route(result, instance):
-    """Convert an evaluated solution's routes into labeled map coordinates."""
+    """Serialize exact evaluated truck/drone routes and synchronized steps."""
     routes = result["routes"]
     nodes = []
+
     def add_node(node_id, kind, label, xy):
         nodes.append({"id": node_id, "type": kind, "kind": kind, "label": label,
                       "x": float(xy[1]), "y": float(xy[0])})
 
-    for i, xy in enumerate(instance.depot_xy): add_node(f"D{i}", "depot", f"Depot {i+1}", xy)
-    for i, xy in enumerate(instance.satellite_xy): add_node(f"S{i}", "satellite", f"Satellite {i+1}", xy)
-    for i, xy in enumerate(instance.customer_xy): add_node(f"C{i}", "customer", f"Customer {i+1}", xy)
+    for i, xy in enumerate(instance.depot_xy):
+        add_node(f"D{i}", "depot", f"Depot {i+1}", xy)
+    for i, xy in enumerate(instance.satellite_xy):
+        add_node(f"S{i}", "satellite", f"Satellite {i+1}", xy)
+    for i, xy in enumerate(instance.customer_xy):
+        add_node(f"C{i}", "customer", f"Customer {i+1}", xy)
 
     edges, truck_paths, drone_paths, rotation_steps = [], [], [], []
     step_no = 0
     node_labels = {node["id"]: node["label"] for node in nodes}
-    drone_customers_by_sat = {s: [] for s in range(instance.n_satellites)}
-    for drone_route in routes["drone_routes"]:
-        sat, *customer_nodes = drone_route
-        drone_customers_by_sat[sat].extend(customer_nodes)
+    d_count, s_count = instance.n_depots, instance.n_satellites
 
     def add_step(vehicle, route_index, node_id, from_id=None, distance=0.0,
                  travel=0.0, wait=0.0, wait_at=None, load=0.0, battery=None,
-                 action=None):
+                 action=None, **details):
         nonlocal step_no
         step_no += 1
         rotation_steps.append({
@@ -172,95 +240,129 @@ def _live_route(result, instance):
             "from_node_id": from_id, "distance_km": float(distance),
             "travel_time_min": float(travel), "wait_min": float(wait),
             "wait_at": wait_at, "load_kg": float(load),
-            "battery_remaining": None if battery is None else float(max(0.0, battery)),
-            "action": action,
+            "battery_remaining": None if battery is None else float(battery),
+            "action": action, **details,
         })
 
-    for depot, sats in enumerate(routes["truck_routes"]):
-        if not sats: continue
-        path = [f"D{depot}", *[f"S{s}" for s in sats], f"D{depot}"]
+    truck_tours = routes.get("truck_tours", [])
+    for tour in truck_tours:
+        depot = int(tour["depot"])
+        satellites = list(tour["satellites"])
+        if not satellites:
+            continue
+        path = [f"D{depot}", *[f"S{s}" for s in satellites], f"D{depot}"]
         truck_paths.append(path)
+        route_index = len(truck_paths)
         for a, b in zip(path, path[1:]):
-            edges.append({"from": a, "to": b, "kind": "truck",
-                          "route_index": len(truck_paths)})
-        truck_load = sum(instance.demand[n-instance.n_satellites]
-                         for sat in sats for n in drone_customers_by_sat[sat]
-                         if instance.customer_types[n-instance.n_satellites].strip().lower() != "pickup")
-        add_step("truck", len(truck_paths), path[0], load=truck_load)
-        current_load, current = truck_load, path[0]
+            edges.append({"from": a, "to": b, "kind": "truck", "route_index": route_index})
+        current_load = float(tour.get("load", 0.0))
+        current_time = float(tour.get("start_time", 0.0))
+        add_step("truck", route_index, path[0], load=current_load,
+                 load_before_kg=current_load, load_after_kg=current_load,
+                 remaining_capacity_kg=max(0.0, instance.truck_capacity-current_load),
+                 arrival_time_min=current_time, departure_time_min=current_time)
+        stops = iter(tour.get("stops", []))
+        current = path[0]
         for target in path[1:]:
-            a_idx = int(current[1:]) if current.startswith("D") else instance.n_depots + int(current[1:])
-            b_idx = int(target[1:]) if target.startswith("D") else instance.n_depots + int(target[1:])
-            distance = instance.truck_distance[a_idx, b_idx]
-            travel = 60.0 * distance / instance.truck_speed
-            delivered = 0.0
-            collected = 0.0
+            a_idx = int(current[1:]) if current.startswith("D") else d_count+int(current[1:])
+            b_idx = int(target[1:]) if target.startswith("D") else d_count+int(target[1:])
+            distance = float(instance.truck_distance[a_idx, b_idx])
+            travel = 60.0*distance/instance.truck_speed
             if target.startswith("S"):
                 sat = int(target[1:])
-                for n in drone_customers_by_sat[sat]:
-                    ci = n-instance.n_satellites
-                    if instance.customer_types[ci].strip().lower() == "pickup":
-                        collected += instance.demand[ci]
-                    else:
-                        delivered += instance.demand[ci]
-            add_step("truck", len(truck_paths), target, current, distance, travel,
-                     load=current_load)
-            current_load = max(0.0, current_load-delivered)+collected
+                stop = next(stops, {})
+                arrival = float(stop.get("arrival_time", current_time+travel))
+                load_before = float(stop.get("load_before", current_load))
+                dropped = float(stop.get("delivery_drop", 0.0))
+                load_after = float(stop.get("load_after", max(0.0, load_before-dropped)))
+                sigma = float(instance.service[sat])
+                departure = arrival+sigma
+                add_step("truck", route_index, target, current, distance, travel,
+                         load=load_before, action="Satellite drop" if dropped else "Satellite visit",
+                         load_before_kg=load_before, load_after_kg=load_after,
+                         delivery_drop_kg=dropped,
+                         remaining_capacity_kg=max(0.0, instance.truck_capacity-load_after),
+                         arrival_time_min=arrival, satellite_service_min=sigma,
+                         departure_time_min=departure, satellite_ready_time_min=arrival+sigma)
+                current_load, current_time = load_after, departure
+            else:
+                arrival = current_time+travel
+                add_step("truck", route_index, target, current, distance, travel,
+                         load=current_load, action="Depot return",
+                         load_before_kg=current_load, load_after_kg=current_load,
+                         remaining_capacity_kg=max(0.0, instance.truck_capacity-current_load),
+                         arrival_time_min=arrival, departure_time_min=arrival)
+                current_time = arrival
             current = target
-    for route in routes["drone_routes"]:
-        sat, *customers = route
-        if not customers: continue
-        final_node = customers[-1]
-        end_sat = int(np.argmin(instance.drone_distance[final_node, :instance.n_satellites]))
-        path = [f"S{sat}", *[f"C{n-instance.n_satellites}" for n in customers], f"S{end_sat}"]
-        drone_paths.append(path)
-        route_index = len(drone_paths)
-        for a, b in zip(path, path[1:]):
-            edges.append({"from": a, "to": b, "kind": "drone",
-                          "route_index": route_index})
-        initial_load = sum(instance.demand[n-instance.n_satellites] for n in customers
-                           if instance.customer_types[n-instance.n_satellites].strip().lower() != "pickup")
-        add_step("drone", route_index, path[0], load=initial_load,
-                 battery=instance.battery)
-        current_id, current_idx, current_time = path[0], sat, 0.0
-        load, battery = initial_load, instance.battery
-        for node in customers:
-            ci = node-instance.n_satellites
-            target_id = f"C{ci}"
-            target_idx = instance.n_satellites + ci
-            distance = instance.drone_distance[current_idx, target_idx]
-            travel = 60.0 * distance / instance.drone_speed
-            earliest, latest = instance.windows[ci]
-            launch_wait = max(0.0, earliest-current_time-travel) if current_id.startswith("S") and np.isfinite(earliest) else 0.0
-            current_time += launch_wait
-            arrival = current_time+travel
-            customer_wait = max(0.0, earliest-arrival) if np.isfinite(earliest) else 0.0
-            wait = launch_wait+customer_wait
-            energy = POWER_C * (5.0+load)**1.5 * (distance/instance.drone_speed+customer_wait/60.0)
-            battery -= energy
-            current_time = arrival+customer_wait+instance.service[instance.n_satellites+ci]
-            action = instance.customer_types[ci].strip().lower()
-            action = "Pickup" if action == "pickup" else "Delivery"
-            add_step("drone", route_index, target_id, current_id, distance, travel,
-                     wait, "satellite" if launch_wait > 0 else ("customer" if customer_wait > 0 else None),
-                     load, battery, action)
-            if action == "Pickup": load += instance.demand[ci]
-            else: load = max(0.0, load-instance.demand[ci])
-            current_id, current_idx = target_id, target_idx
-        return_distance = instance.drone_distance[current_idx, end_sat]
-        return_time = 60.0*return_distance/instance.drone_speed
-        battery -= POWER_C*(5.0+load)**1.5*(return_distance/instance.drone_speed)
-        add_step("drone", route_index, f"S{end_sat}", current_id,
-                 return_distance, return_time, load=load, battery=battery)
 
-    truck_names = [f"D{i}" for i in range(instance.n_depots)] + [
-        f"S{i}" for i in range(instance.n_satellites)]
-    drone_names = [f"S{i}" for i in range(instance.n_satellites)] + [
-        f"C{i}" for i in range(instance.n_customers)]
+    physical_paths = routes.get("drone_paths", [])
+    route_details = result.get("drone_route_details", routes.get("drone_route_details", []))
+    drone_customer_routes = routes.get("drone_routes", [])
+    for route_index, route in enumerate(drone_customer_routes, start=1):
+        if len(route) < 2:
+            continue
+        physical = physical_paths[route_index-1] if route_index-1 < len(physical_paths) else route
+        path = [f"S{int(physical[0])}"]
+        path.extend(f"C{int(node)-s_count}" for node in physical[1:-1])
+        if len(physical) > len(route):
+            path.append(f"S{int(physical[-1])}")
+        else:
+            final_customer = int(route[-1])
+            recovery = int(np.argmin(instance.drone_distance[final_customer, :s_count]))
+            path.append(f"S{recovery}")
+        drone_paths.append(path)
+        for a, b in zip(path, path[1:]):
+            edges.append({"from": a, "to": b, "kind": "drone", "route_index": route_index})
+        # evaluate_routes keeps route_details indexed by the decoder's
+        # one-based route_index (slot zero is intentionally unused).
+        detail = (route_details[route_index]
+                  if route_index < len(route_details) and route_details[route_index]
+                  else route_details[route_index-1]
+                  if route_index-1 < len(route_details) and route_details[route_index-1]
+                  else {})
+        departure = float(detail.get("departure_time", 0.0))
+        launch_sat = int(route[0])
+        ready_list = routes.get("satellite_ready", [0.0]*s_count)
+        satellite_ready = float(ready_list[launch_sat])
+        launch_wait = max(0.0, departure-satellite_ready)
+        initial_load = float(detail.get("initial_delivery_load", 0.0))
+        add_step("drone", route_index, f"S{launch_sat}", load=initial_load,
+                 battery=instance.battery, action="Launch",
+                 load_before_kg=initial_load, load_after_kg=initial_load,
+                 departure_time_min=departure, satellite_ready_time_min=satellite_ready,
+                 wait=launch_wait, wait_at="satellite" if launch_wait else None)
+        now = departure
+        legs = detail.get("legs", [])
+        for leg in legs:
+            from_node, to_node = int(leg["from"]), int(leg["to"])
+            from_id = f"S{from_node}" if from_node < s_count else f"C{from_node-s_count}"
+            to_id = f"S{to_node}" if to_node < s_count else f"C{to_node-s_count}"
+            if to_node >= s_count:
+                ci = to_node-s_count
+                action = "Pickup" if instance.customer_types[ci].strip().lower() == "pickup" else "Delivery"
+            else:
+                action = "Recovery"
+            arrival = float(leg.get("arrival_time", now+float(leg.get("travel_time", 0.0))))
+            wait = float(leg.get("wait", 0.0))
+            service = float(instance.service[to_node]) if to_node >= s_count else 0.0
+            after = float(leg.get("load_after", leg.get("load_before", 0.0)))
+            add_step("drone", route_index, to_id, from_id,
+                     float(leg.get("distance", 0.0)), float(leg.get("travel_time", 0.0)),
+                     wait, "customer" if wait else None,
+                     float(leg.get("load_before", 0.0)),
+                     float(leg.get("battery_after", 0.0)), action,
+                     load_before_kg=float(leg.get("load_before", 0.0)),
+                     load_after_kg=after, energy_wh=float(leg.get("energy", 0.0)),
+                     arrival_time_min=arrival,
+                     departure_time_min=arrival+wait+service,
+                     customer_service_min=service)
+            now = arrival+service+wait
+
+    truck_names = [f"D{i}" for i in range(d_count)] + [f"S{i}" for i in range(s_count)]
+    drone_names = [f"S{i}" for i in range(s_count)] + [f"C{i}" for i in range(instance.n_customers)]
     distance_summary = {
         "distance_unit": "km", "time_unit": "min",
-        "truck_speed_kmh": instance.truck_speed,
-        "drone_speed_kmh": instance.drone_speed,
+        "truck_speed_kmh": instance.truck_speed, "drone_speed_kmh": instance.drone_speed,
         "truck_nodes": truck_names, "truck_distance_km": instance.truck_distance.tolist(),
         "truck_time_min": (60.0*instance.truck_distance/instance.truck_speed).tolist(),
         "drone_nodes": drone_names, "drone_distance_km": instance.drone_distance.tolist(),
@@ -270,25 +372,36 @@ def _live_route(result, instance):
             "truck_edges": [edge for edge in edges if edge["kind"] == "truck"],
             "drone_edges": [edge for edge in edges if edge["kind"] == "drone"],
             "truck_routes": truck_paths, "drone_routes": drone_paths,
-            "rotation_steps": rotation_steps, "distance_summary": distance_summary}
-
+            "drone_paths": drone_paths, "rotation_steps": rotation_steps,
+            "distance_summary": distance_summary}
 
 def _notify(on_event, event_type, generation, fe, budget, hv, cv, obj, results,
             archive, epsilon, nr, instance, early_stopped=False, stop_reason=None,
             egecs_evaluated=0, generation_budget=0, es_window=8,
-            es_relative_threshold=0.00005, maturity_fraction=0.60):
+            es_relative_threshold=0.00005, maturity_fraction=0.60,
+            sigma=0.0, n_r=None, egecs_local_stopped=False,
+            egecs_stop_reason=None, egecs_local_front=None,
+            egecs_candidates=0, egecs_granular_candidates=0,
+            egecs_chain_candidates=0):
     if on_event is None: return
     feasible_front = []
+    seen_objectives = set()
     for entry in archive:
+        objective_key = tuple(round(float(value), 10) for value in entry["obj"])
+        if objective_key in seen_objectives:
+            continue
+        seen_objectives.add(objective_key)
         solution_route = _live_route(entry["result"], instance)
         feasible_front.append({
             "id": entry["id"], "f1": float(entry["obj"][0]),
             "f2": float(entry["obj"][1]), "cv": 0.0,
+            "FC": float(entry["obj"][0]), "OC": float(entry["obj"][1]),
             "nodes": solution_route["nodes"],
             "best_route": {"truck_edges": solution_route["truck_edges"],
                            "drone_edges": solution_route["drone_edges"],
                            "truck_routes": solution_route["truck_routes"],
                            "drone_routes": solution_route["drone_routes"],
+                           "drone_paths": solution_route["drone_paths"],
                            "rotation_steps": solution_route["rotation_steps"]},
             "rotation_steps": solution_route["rotation_steps"],
             "distance_summary": solution_route["distance_summary"],
@@ -302,7 +415,7 @@ def _notify(on_event, event_type, generation, fe, budget, hv, cv, obj, results,
     else: best = None
     route_data = _live_route(best, instance) if best else {
         "nodes": [], "truck_edges": [], "drone_edges": [],
-        "truck_routes": [], "drone_routes": [], "rotation_steps": [],
+        "truck_routes": [], "drone_routes": [], "drone_paths": [], "rotation_steps": [],
         "distance_summary": {}}
     payload = {
         "event": event_type, "instance": instance.name,
@@ -311,22 +424,35 @@ def _notify(on_event, event_type, generation, fe, budget, hv, cv, obj, results,
         "cv_zero_count": int(np.sum(np.asarray(cv) == 0.0)),
         "cv_min": float(np.min(cv)) if len(cv) else None,
         "cv_mean": float(np.mean(cv)) if len(cv) else None,
-        "epsilon": float(epsilon), "nr": int(nr),
+        "epsilon": float(epsilon), "nr": float(nr),
+        "sigma": float(sigma), "n_r": None if n_r is None else int(n_r),
         "pareto_front": feasible_front, "early_stopped": bool(early_stopped),
         "stop_reason": stop_reason,
         "egecs_evaluated": int(egecs_evaluated),
+        "egecs_candidates": int(egecs_candidates),
+        "egecs_granular_candidates": int(egecs_granular_candidates),
+        "egecs_ejection_chain_candidates": int(egecs_chain_candidates),
+        "egecs_local_stopped": bool(egecs_local_stopped),
+        "egecs_stop_reason": egecs_stop_reason,
+        "egecs_local_front": egecs_local_front or [],
         "generation_budget": int(generation_budget), "es_window": int(es_window),
         "es_relative_threshold": float(es_relative_threshold),
         "maturity_generation": int(np.ceil(generation_budget * maturity_fraction)),
         "best_f1": float(best["f1"]) if best else None,
         "best_f2": float(best["f2"]) if best else None,
+        "best_FC": float(best.get("FC", best["f1"])) if best else None,
+        "best_OC": float(best.get("OC", best["f2"])) if best else None,
+        "FC": float(best.get("FC", best["f1"])) if best else None,
+        "OC": float(best.get("OC", best["f2"])) if best else None,
         "best_cv": float(best["CV"]) if best else None,
         "best_solution_id": best_entry["id"] if best_entry else None,
         "nodes": route_data["nodes"],
+        "drone_paths": route_data["drone_paths"],
         "best_route": {"truck_edges": route_data["truck_edges"],
                        "drone_edges": route_data["drone_edges"],
                        "truck_routes": route_data["truck_routes"],
                        "drone_routes": route_data["drone_routes"],
+                       "drone_paths": route_data["drone_paths"],
                        "rotation_steps": route_data["rotation_steps"]},
         "rotation_steps": route_data["rotation_steps"],
         "distance_summary": route_data["distance_summary"],
@@ -360,10 +486,11 @@ def run_dsde(instance, population_size=24, generations=20, seed=None,
     X = rng.random((population_size, dim))
     obj, cv, results = _evaluate(X, instance)
     fe = population_size
-    epsilon0 = float(np.max(cv, initial=0.0))
-    if reference is None:
-        ref = np.maximum(np.max(obj, axis=0) * 1.1, np.max(obj, axis=0) + 1e-9)
-    else: ref = np.asarray(reference, dtype=float)
+    parts = _constraint_parts(results)
+    epsilon0 = float(np.max(parts[:, 1], initial=0.0))
+    objective_upper = np.maximum(np.max(obj, axis=0), 1e-12)
+    if reference is not None:
+        objective_upper = np.maximum(np.asarray(reference, dtype=float), 1e-12)
     history, epsilon_history, nr_history = [], [], []
     fe_history = [fe]
     archive = [{"id": hashlib.sha1(np.asarray(x, dtype=np.float64).tobytes()).hexdigest()[:12],
@@ -374,37 +501,67 @@ def run_dsde(instance, population_size=24, generations=20, seed=None,
         keep = [i for i, p in enumerate(ao) if not np.any(
             np.all(ao <= p, axis=1) & np.any(ao < p, axis=1))]
         archive = [archive[i] for i in keep]
-    history.append(hypervolume_2d(np.asarray([e["obj"] for e in archive]).reshape(-1, 2), ref)
+    history.append(normalized_hypervolume_2d(np.asarray([e["obj"] for e in archive]).reshape(-1, 2), objective_upper)
                    if archive else 0.0)
     _notify(on_event, "started", 0, fe, budget, history[-1], cv, obj, results,
             archive, 0.0, 0, instance, generation_budget=generations,
             es_window=early_stopping_window,
             es_relative_threshold=early_stopping_threshold,
             maturity_fraction=maturity_fraction)
-    stopper = ParetoEarlyStopping(early_stopping_window,
-                                  early_stopping_threshold, maturity_fraction)
     stopped_early = False
+    local_search_stops = 0
+    egecs_evaluations_total = 0
     completed_generations = 0
+    movement_history = []
+    convergence_history = []
+    sigma = 0.0
+    sigma_history = []
+    radius_history = []
+    previous_mean = None
+    previous_X = X.copy()
+    sigma_adapted = False
     for gen in range(1, generations + 1):
         remaining = budget - fe
         if remaining <= 0: break
-        eps = _dcr(cv, gen, generations, epsilon0)
-        n_r = max(1, int(round(np.sqrt(dim) * (1.0-gen/generations))))
+        eps = _dcr(parts[:, 1], gen, generations, epsilon0)
+        progress = gen / max(1, generations)
+        radius = _niche_radius(progress, dim, sigma)
+        n_r = max(1, int(round(np.sqrt(dim) * max(0.0, 1.0-progress))))
         candidate_limit = min(population_size, remaining)
-        egecs_X = generate_neighbors(archive, instance, rng) if use_egecs and archive else []
-        egecs_count = min(len(egecs_X), candidate_limit // 2)
+        egecs_result = (generate_neighbors(
+            archive, instance, rng, max_evaluations=candidate_limit//2,
+            use_es=use_es) if use_egecs and archive else {
+                "candidates": [], "evaluations": 0, "stopped_early": False,
+                "candidates_generated": 0, "granular_candidates": 0,
+                "ejection_chain_candidates": 0,
+                "stop_reason": None, "local_front": []})
+        egecs_candidates = egecs_result["candidates"]
+        egecs_count = int(egecs_result["evaluations"])
+        egecs_evaluations_total += egecs_count
         offspring_count = candidate_limit - egecs_count
-        offspring_X = _offspring(X, obj, cv, eps, gen, generations, rng, cr, f)[:offspring_count]
-        trial_X = [*offspring_X, *egecs_X[:egecs_count]]
-        trial_obj, trial_cv, trial_results = _evaluate(trial_X, instance) if trial_X else (
+        offspring_X = _offspring(X, obj, cv, eps, gen, generations, rng, cr, f,
+                                 constraint_parts=parts)[:offspring_count]
+        offspring_obj, offspring_cv, offspring_results = _evaluate(offspring_X, instance) if len(offspring_X) else (
             np.empty((0, 2)), np.empty(0), [])
+        egecs_X = [candidate["x"] for candidate in egecs_candidates]
+        egecs_results = [candidate["result"] for candidate in egecs_candidates]
+        egecs_obj = np.asarray([[r["f1"], r["f2"]] for r in egecs_results], dtype=float).reshape(-1, 2)
+        egecs_cv = np.asarray([r["CV"] for r in egecs_results], dtype=float)
+        trial_X = [*offspring_X, *egecs_X]
+        trial_obj = np.vstack((offspring_obj, egecs_obj))
+        trial_cv = np.r_[offspring_cv, egecs_cv]
+        trial_results = [*offspring_results, *egecs_results]
+        trial_parts = _constraint_parts(trial_results)
         fe += len(trial_X)
         XX = np.vstack((X, trial_X))
         OO = np.vstack((obj, trial_obj))
         CC = np.r_[cv, trial_cv]
+        PP = np.vstack((parts, trial_parts))
         all_results = [*results, *trial_results]
-        selected = _select(XX, OO, CC, population_size, eps, n_r)
+        selected = _select(XX, OO, CC, population_size, eps, n_r, radius,
+                           constraint_parts=PP)
         X, obj, cv = XX[selected], OO[selected], CC[selected]
+        parts = PP[selected]
         results = [all_results[i] for i in selected]
         # Archive all feasible evaluated candidates, then retain the unique
         # objective nondominated front and one representative per genotype.
@@ -418,42 +575,73 @@ def run_dsde(instance, population_size=24, generations=20, seed=None,
             keep = [i for i, p in enumerate(ao) if not np.any(
                 np.all(ao <= p, axis=1) & np.any(ao < p, axis=1))]
             archive = [archive[i] for i in keep]
-        hv = hypervolume_2d(np.asarray([e["obj"] for e in archive]).reshape(-1, 2), ref) if archive else 0.0
+        if len(OO):
+            objective_upper = np.maximum(objective_upper, np.max(OO, axis=0))
+        hv = normalized_hypervolume_2d(np.asarray([e["obj"] for e in archive]).reshape(-1, 2), objective_upper) if archive else 0.0
         history.append(hv)
         fe_history.append(fe)
         epsilon_history.append(eps); nr_history.append(n_r)
+        radius_history.append(radius)
+        mean_obj = np.mean(obj, axis=0)
+        if previous_mean is not None:
+            roc = float(np.linalg.norm(mean_obj-previous_mean) / max(np.linalg.norm(previous_mean), 1e-12))
+            convergence_history.append(roc)
+        previous_mean = mean_obj
+        movement_history.append(float(np.mean(np.linalg.norm(X-previous_X, axis=1))))
+        fronts = _fronts(obj, parts[:, 0], parts[:, 1], eps, X, radius)
+        pnd = len(fronts[0])/max(1, len(X)) if fronts else 0.0
+        if not sigma_adapted and len(convergence_history) >= 2:
+            if pnd > 0.9 and convergence_history[-1] < 1e-3:
+                window_move = movement_history[-10:]
+                # Scale the rolling population-movement estimate into the
+                # generation axis used by the U-shaped Gaussian (Eq. 50).
+                sigma = max(1.0/max(generations, 1),
+                            float(np.std(window_move)) if len(window_move)>1 else 0.1/max(generations,1))
+                sigma_adapted = True
+        previous_X = X.copy()
+        sigma_history.append(float(sigma))
         completed_generations = gen
-        should_stop = use_es and stopper.should_stop(history, bool(archive), generations, gen)
-        stop_reason = ("feasible Pareto archive matured and HV gain stayed below threshold "
-                       f"for {early_stopping_window} generations") if should_stop else None
+        local_stopped = bool(egecs_result["stopped_early"])
+        if local_stopped:
+            local_search_stops += 1
+        local_stop_reason = egecs_result["stop_reason"]
         if use_egecs:
             _notify(on_event, "egecs", gen, fe, budget, hv, cv, obj, results, archive,
-                    eps, n_r, instance, egecs_evaluated=egecs_count,
+                    eps, radius, instance, egecs_evaluated=egecs_count,
                     generation_budget=generations, es_window=early_stopping_window,
                     es_relative_threshold=early_stopping_threshold,
-                    maturity_fraction=maturity_fraction)
+                    maturity_fraction=maturity_fraction, sigma=sigma, n_r=n_r,
+                    egecs_local_stopped=local_stopped,
+                    egecs_stop_reason=local_stop_reason,
+                    egecs_local_front=egecs_result["local_front"],
+                    egecs_candidates=egecs_result["candidates_generated"],
+                    egecs_granular_candidates=egecs_result["granular_candidates"],
+                    egecs_chain_candidates=egecs_result["ejection_chain_candidates"])
         _notify(on_event, "generation", gen, fe, budget, hv, cv, obj, results,
-                archive, eps, n_r, instance, early_stopped=bool(should_stop),
-                stop_reason=stop_reason, generation_budget=generations,
+                archive, eps, radius, instance, early_stopped=False,
+                stop_reason=None, generation_budget=generations,
                 es_window=early_stopping_window,
                 es_relative_threshold=early_stopping_threshold,
-                maturity_fraction=maturity_fraction)
-        if should_stop:
-            stopped_early = True
-            _notify(on_event, "early_stopping", gen, fe, budget, hv, cv, obj, results,
-                    archive, eps, n_r, instance, early_stopped=True,
-                    stop_reason=stop_reason, generation_budget=generations,
-                    es_window=early_stopping_window,
-                    es_relative_threshold=early_stopping_threshold,
-                    maturity_fraction=maturity_fraction)
-            break
+                maturity_fraction=maturity_fraction, sigma=sigma, n_r=n_r,
+                egecs_local_stopped=local_stopped,
+                egecs_stop_reason=local_stop_reason,
+                egecs_local_front=egecs_result["local_front"],
+                egecs_candidates=egecs_result["candidates_generated"],
+                egecs_granular_candidates=egecs_result["granular_candidates"],
+                egecs_chain_candidates=egecs_result["ejection_chain_candidates"])
     archive_results = [entry["result"] for entry in archive]
     feasible = [r for r in results if r["CV"] == 0.0]
     if not feasible: feasible = archive_results.copy()
     return {"population": results, "feasible": feasible, "archive": archive_results,
+            "archive_solutions": archive,
             "objectives": obj, "cv": cv, "hv": history[-1], "hv_history": history,
             "epsilon_history": epsilon_history, "n_r_history": nr_history,
             "fe_history": fe_history,
-            "reference": np.asarray(ref), "FE": fe, "generations": completed_generations,
+            "reference": np.asarray([1.0, 1.0]),
+            "objective_normalization_upper": objective_upper,
+            "sigma_history": sigma_history, "niche_radius_history": radius_history,
+            "FE": fe, "generations": completed_generations,
             "runtime_seconds": perf_counter() - started, "stopped_early": stopped_early,
+            "egecs_local_search_stops": local_search_stops,
+            "egecs_evaluations": egecs_evaluations_total,
             "max_FE": budget}
