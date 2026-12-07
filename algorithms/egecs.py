@@ -8,9 +8,12 @@ recomputed together instead of filtering moves with simplified surrogates.
 
 from __future__ import annotations
 
+import time
 import numpy as np
 
-from problem.evaluation import aimfcn6_priority_features, decode, evaluate
+from problem.evaluation import (
+    aimfcn6_priority_features, decode, evaluate, evaluate_routes, is_strictly_feasible,
+)
 from .early_stopping import ParetoEarlyStopping
 
 
@@ -139,7 +142,8 @@ def _route_within_capacity(route_customers, instance):
     return True
 
 
-def _ejection_orders(route_customers, granular, max_depth=3, instance=None):
+def _ejection_orders(route_customers, granular, max_depth=3, instance=None,
+                     return_routes=False):
     """Yield flattened orders from granular links in an ejection chain.
 
     Each yielded order is backed by a route-level transfer: a customer moves
@@ -190,17 +194,19 @@ def _ejection_orders(route_customers, granular, max_depth=3, instance=None):
                             if (len(flat) == expected_count
                                     and len(set(flat)) == expected_count
                                     and all(_route_within_capacity(r, instance) for r in routes)):
-                                yield flat
+                                yield (flat, [list(r) for r in routes]) if return_routes else flat
                             break
                         current_target, current_anchor = next_options[0]
                         moving = ejected
 
 
 def _iter_proposals(route_customers, granular, order, instance):
-    """Lazily yield (candidate_order, candidate_kind) on demand."""
-    for candidate_order in _ejection_orders(route_customers, granular, max_depth=3, instance=instance):
+    """Lazily yield (candidate_order, candidate_kind, target_routes) on demand."""
+    for candidate_order, target_routes in _ejection_orders(
+            route_customers, granular, max_depth=3, instance=instance,
+            return_routes=True):
         if len(candidate_order) == instance.n_customers:
-            yield candidate_order, "ejection_chain"
+            yield candidate_order, "ejection_chain", target_routes
     # Use granular links to open transfers when the decoded plan currently
     # has one sortie or a chain could not be formed between distinct routes.
     for ci in order:
@@ -208,11 +214,11 @@ def _iter_proposals(route_customers, granular, order, instance):
             moved = [v for v in order if v != ci]
             pos = moved.index(cj) if cj in moved else len(moved)
             moved.insert(pos, ci)
-            yield moved, "granular"
+            yield moved, "granular", None
 
 
 def generate_neighbors(archive, instance, rng, top_k=None, *, max_evaluations=8,
-                       use_es=False):
+                       use_es=False, strict_instance=None):
     """Run EGECS proposals and return their canonical evaluation results.
 
     The cap is an evaluation budget: each returned candidate has had exactly
@@ -224,21 +230,29 @@ def generate_neighbors(archive, instance, rng, top_k=None, *, max_evaluations=8,
     if not archive or max_evaluations <= 0:
         return {"candidates": [], "candidates_generated": 0, "evaluations": 0,
                 "granular_candidates": 0, "ejection_chain_candidates": 0,
+                "decoder_calls": 0, "rejected_proposals": 0,
+                "inner_simulations": 0, "local_runtime_sec": 0.0,
                 "stopped_early": False, "stop_reason": None, "local_front": []}
+    t0 = time.perf_counter()
     stopper = ParetoEarlyStopping() if use_es else None
+    existing_points = [e["obj"] for e in archive if "obj" in e]
     candidates, local = [], []
     seen = set()
+    decoder_calls = 0
+    rejected_proposals = 0
+    inner_simulations = 0
     elites = select_elites(archive, rng, top_k)
     for elite in elites:
         parent = np.asarray(elite["x"], dtype=float)
         decoded = decode(parent, instance)
+        decoder_calls += 1
         _, route_customers = _customer_routes(decoded, instance)
         granular = _granular_neighbors(instance, [i for r in route_customers for i in r])
         order = [ci for route in route_customers for ci in route]
 
         # ES counts only newly evaluated local candidates. Existing archive
         # elites seed the moves but never count as newly discovered options.
-        for candidate_order, candidate_kind in _iter_proposals(
+        for candidate_order, candidate_kind, target_routes in _iter_proposals(
                 route_customers, granular, order, instance):
             if len(candidates) >= max_evaluations:
                 break
@@ -247,17 +261,28 @@ def generate_neighbors(archive, instance, rng, top_k=None, *, max_evaluations=8,
                      _priority_keys(candidate_order, instance.n_customers))
             key = np.round(child, 10).tobytes()
             if key in seen or np.array_equal(child, parent):
+                rejected_proposals += 1
                 continue
             seen.add(key)
             # A projected 10-gene aimFcn6 strategy can map back to its parent
             # phenotype. Such a proposal is not a physical route move and
             # must not enter the EGECS candidate set or local ES count.
             candidate_routes = decode(child, instance)
+            decoder_calls += 1
             if _signature(candidate_routes) == _signature(decoded):
+                rejected_proposals += 1
                 continue
+            if target_routes is not None:
+                _, decoded_cust_routes = _customer_routes(candidate_routes, instance)
+                flat_decoded = [c for r in decoded_cust_routes for c in r]
+                flat_target = [c for r in target_routes for c in r]
+                if sorted(flat_decoded) != sorted(flat_target):
+                    rejected_proposals += 1
+                    continue
             # Complete evaluation recomputes all satellites, truck tours,
             # delivery loads, arrival/sigma synchronization, battery and TW CV.
             result = evaluate(child, instance)
+            inner_simulations += 1
             candidate = {"x": child, "result": result,
                          "obj": np.asarray([result["f1"], result["f2"]]),
                          "CV": float(result["CV"]),
@@ -268,20 +293,34 @@ def generate_neighbors(archive, instance, rng, top_k=None, *, max_evaluations=8,
                 candidate["kind"] = "ejection_chain"
             else:
                 candidate["kind"] = "granular"
-            local.append(result)
-            if stopper and stopper.should_stop(local):
+            if stopper is not None:
+                if strict_instance is not None and strict_instance is not instance:
+                    strict_res = evaluate_routes(candidate_routes["drone_paths"], strict_instance)
+                    if is_strictly_feasible(strict_res):
+                        local.append(strict_res)
+                else:
+                    local.append(result)
+            if stopper and stopper.should_stop(local, existing_points=existing_points):
                 return {"candidates": candidates, "candidates_generated": len(candidates),
                         "evaluations": len(candidates),
                         "granular_candidates": sum(c["kind"] == "granular" for c in candidates),
                         "ejection_chain_candidates": sum(c["kind"] == "ejection_chain" for c in candidates),
+                        "decoder_calls": decoder_calls,
+                        "rejected_proposals": rejected_proposals,
+                        "inner_simulations": inner_simulations,
+                        "local_runtime_sec": time.perf_counter() - t0,
                         "stopped_early": True,
                         "stop_reason": "3 new unique feasible nondominated local objective points found",
-                        "local_front": stopper.nondominated_points(local).tolist()}
+                        "local_front": stopper.nondominated_points(local, existing_points=existing_points).tolist()}
         if len(candidates) >= max_evaluations:
             break
     return {"candidates": candidates, "candidates_generated": len(candidates),
             "evaluations": len(candidates),
             "granular_candidates": sum(c["kind"] == "granular" for c in candidates),
             "ejection_chain_candidates": sum(c["kind"] == "ejection_chain" for c in candidates),
+            "decoder_calls": decoder_calls,
+            "rejected_proposals": rejected_proposals,
+            "inner_simulations": inner_simulations,
+            "local_runtime_sec": time.perf_counter() - t0,
             "stopped_early": False, "stop_reason": None,
-            "local_front": (stopper.nondominated_points(local).tolist() if stopper else [])}
+            "local_front": (stopper.nondominated_points(local, existing_points=existing_points).tolist() if stopper else [])}

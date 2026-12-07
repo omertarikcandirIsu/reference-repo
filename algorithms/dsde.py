@@ -642,6 +642,10 @@ def run_dsde(instance, population_size=24, generations=20, seed=None,
     stopped_early = False
     local_search_stops = 0
     egecs_evaluations_total = 0
+    egecs_decoder_calls = 0
+    egecs_rejected_proposals = 0
+    egecs_inner_simulations = 0
+    egecs_local_runtime_sec = 0.0
     completed_generations = 0
     movement_history = []
     convergence_history = []
@@ -691,7 +695,7 @@ def run_dsde(instance, population_size=24, generations=20, seed=None,
             candidate_limit = min(candidate_limit, strict_start_fe-fe)
         egecs_result = (generate_neighbors(
             search_archive, eval_instance, rng, max_evaluations=candidate_limit//2,
-            use_es=use_es) if use_egecs and search_archive else {
+            use_es=use_es, strict_instance=instance) if use_egecs and search_archive else {
                 "candidates": [], "evaluations": 0, "stopped_early": False,
                 "candidates_generated": 0, "granular_candidates": 0,
                 "ejection_chain_candidates": 0,
@@ -699,6 +703,10 @@ def run_dsde(instance, population_size=24, generations=20, seed=None,
         egecs_candidates = egecs_result["candidates"]
         egecs_count = int(egecs_result["evaluations"])
         egecs_evaluations_total += egecs_count
+        egecs_decoder_calls += int(egecs_result.get("decoder_calls", 0))
+        egecs_rejected_proposals += int(egecs_result.get("rejected_proposals", 0))
+        egecs_inner_simulations += int(egecs_result.get("inner_simulations", 0))
+        egecs_local_runtime_sec += float(egecs_result.get("local_runtime_sec", 0.0))
         offspring_count = candidate_limit - egecs_count
         offspring_X = _offspring(X, obj, cv, eps, gen, generations, rng, cr, f,
                                  constraint_parts=parts, zmin=zmin)[:offspring_count]
@@ -837,4 +845,8 @@ def run_dsde(instance, population_size=24, generations=20, seed=None,
             "runtime_seconds": perf_counter() - started, "stopped_early": stopped_early,
             "egecs_local_search_stops": local_search_stops,
             "egecs_evaluations": egecs_evaluations_total,
+            "egecs_decoder_calls": egecs_decoder_calls,
+            "egecs_rejected_proposals": egecs_rejected_proposals,
+            "egecs_inner_simulations": egecs_inner_simulations,
+            "egecs_local_runtime_sec": egecs_local_runtime_sec,
             "max_FE": budget}

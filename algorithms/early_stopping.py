@@ -6,25 +6,39 @@ from dataclasses import dataclass
 import numpy as np
 
 
-def feasible_nondominated_points(alternatives, decimals=8):
+def feasible_nondominated_points(alternatives, decimals=8, existing_points=None):
     """Return unique objective coordinates of feasible local alternatives.
 
     Values may be full evaluation dictionaries or ``(f1, f2, CV)`` tuples.
     Rounded objective tuples define uniqueness, so distinct genotypes with the
-    same objective point count once.
+    same objective point count once. Points already present in
+    ``existing_points`` (e.g. archive elites) are excluded.
     """
+    existing = set()
+    if existing_points is not None:
+        for pt in existing_points:
+            existing.add(tuple(np.round(np.asarray(pt, dtype=float)[:2], decimals=decimals)))
     points = []
     for item in alternatives:
         if isinstance(item, dict):
             result = item.get("result", item)
             cv = float(result.get("CV", item.get("CV", np.inf)))
+            constraints = result.get("constraints")
+            if isinstance(constraints, dict) and any(
+                float(constraints.get(k, 0.0)) > 0.0
+                for k in ("truck_capacity", "drone_capacity", "battery",
+                          "time_window", "customer_coverage", "route_closure")
+            ):
+                continue
             objective = (float(result.get("f1", item.get("f1", np.inf))),
                          float(result.get("f2", item.get("f2", np.inf))))
         else:
             objective = (float(item[0]), float(item[1]))
             cv = float(item[2])
         if cv == 0.0 and np.all(np.isfinite(objective)):
-            points.append(objective)
+            rounded = tuple(np.round(np.asarray(objective, dtype=float), decimals=decimals))
+            if rounded not in existing:
+                points.append(objective)
     if not points:
         return np.empty((0, 2), dtype=float)
     points = np.unique(np.round(np.asarray(points, dtype=float), decimals=decimals), axis=0)
@@ -47,8 +61,9 @@ class ParetoEarlyStopping:
     min_alternatives: int = 3
     objective_decimals: int = 8
 
-    def nondominated_points(self, alternatives):
-        return feasible_nondominated_points(alternatives, self.objective_decimals)
+    def nondominated_points(self, alternatives, existing_points=None):
+        return feasible_nondominated_points(
+            alternatives, self.objective_decimals, existing_points=existing_points)
 
-    def should_stop(self, new_alternatives):
-        return len(self.nondominated_points(new_alternatives)) >= self.min_alternatives
+    def should_stop(self, new_alternatives, existing_points=None):
+        return len(self.nondominated_points(new_alternatives, existing_points=existing_points)) >= self.min_alternatives
