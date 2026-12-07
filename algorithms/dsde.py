@@ -13,6 +13,7 @@ import numpy as np
 
 from metrics.hv import normalized_hypervolume_2d
 from problem.evaluation import (POWER_C, evaluate, instance_at_fe,
+                               evaluate_routes, is_strictly_feasible,
                                objective_normalization_upper)
 from .egecs import generate_neighbors
 
@@ -56,7 +57,9 @@ def _constraint_parts(results):
         constraints = result.get("constraints", {})
         hard.append(float(constraints.get("truck_capacity", 0.0)
                           + constraints.get("drone_capacity", 0.0)
-                          + constraints.get("battery", 0.0)))
+                          + constraints.get("battery", 0.0)
+                          + constraints.get("customer_coverage", 0.0)
+                          + constraints.get("route_closure", 0.0)))
         soft.append(float(constraints.get("time_window", 0.0)))
     return np.column_stack((hard, soft)) if results else np.empty((0, 2))
 
@@ -289,6 +292,33 @@ def _update_archive(entries, capacity):
     return unique
 
 
+def _archive_entry(x, result):
+    decision = np.asarray(x, dtype=np.float64)
+    return {"id": hashlib.sha1(decision.tobytes()).hexdigest()[:12],
+            "x": decision.copy(), "obj": np.asarray([result["f1"], result["f2"]]),
+            "result": result}
+
+
+def _strict_route_evaluation(result, instance):
+    """Re-evaluate a fixed physical plan against the original instance."""
+    paths = result.get("routes", {}).get("drone_paths", [])
+    return evaluate_routes(paths, instance) if paths else None
+
+
+def _strict_archive_candidates(X, results, instance):
+    """Validate candidate phenotypes under original windows and hard limits."""
+    strict_results = []
+    entries = []
+    for x, result in zip(X, results):
+        strict_result = _strict_route_evaluation(result, instance)
+        if strict_result is None:
+            continue
+        strict_results.append(strict_result)
+        if is_strictly_feasible(strict_result):
+            entries.append(_archive_entry(x, strict_result))
+    return strict_results, entries
+
+
 def _live_route(result, instance):
     """Serialize exact evaluated truck/drone routes and synchronized steps."""
     routes = result["routes"]
@@ -463,7 +493,9 @@ def _notify(on_event, event_type, generation, fe, budget, hv, cv, obj, results,
             sigma=0.0, n_r=None, egecs_local_stopped=False,
             egecs_stop_reason=None, egecs_local_front=None,
             egecs_candidates=0, egecs_granular_candidates=0,
-            egecs_chain_candidates=0, objective_upper=None):
+            egecs_chain_candidates=0, objective_upper=None,
+            strict_phase_started=False, strict_phase_start_fe=0,
+            strict_phase_fe=0):
     if on_event is None: return
     feasible_front = []
     seen_objectives = set()
@@ -502,7 +534,11 @@ def _notify(on_event, event_type, generation, fe, budget, hv, cv, obj, results,
         "event": event_type, "instance": instance.name,
         "generation": int(generation), "fe_used": int(fe),
         "max_fe": int(budget), "hv": float(hv),
-        "cv_zero_count": int(np.sum(np.asarray(cv) == 0.0)),
+        "cv_zero_count": int(len(archive)),
+        "strict_archive_count": int(len(archive)),
+        "strict_phase_started": bool(strict_phase_started),
+        "strict_phase_start_fe": int(strict_phase_start_fe),
+        "strict_phase_fe": int(strict_phase_fe),
         "cv_min": float(np.min(cv)) if len(cv) else None,
         "cv_mean": float(np.mean(cv)) if len(cv) else None,
         "epsilon": float(epsilon), "nr": float(nr),
@@ -556,9 +592,9 @@ def run_dsde(instance, population_size=24, generations=20, seed=None,
              max_fe=None, on_event=None):
     """Run DSDE with optional EGECS and Pareto-based early stopping.
 
-    FE counts each call to ``problem.evaluate`` exactly once. By default the
-    total budget is ``population_size * (generations + 1)`` including initial
-    population evaluation; EGECS evaluations share the per-generation budget.
+    FE counts each newly evaluated decision vector exactly once. Strict route
+    revalidation of existing plans does not consume FE; EGECS candidates share
+    the same budget as DE offspring.
     """
     if population_size < 4: raise ValueError("population_size must be at least 4")
     if generations < 1: raise ValueError("generations must be positive")
@@ -567,6 +603,9 @@ def run_dsde(instance, population_size=24, generations=20, seed=None,
     started = perf_counter()
     rng = np.random.default_rng(seed)
     dim = 10
+    strict_start_fe = int(np.ceil(0.8*budget))
+    iteration_budget = max(
+        int(generations), int(np.ceil(max(0, budget-population_size)/population_size))+1)
     X = rng.random((population_size, dim))
     fe = population_size
     eval_instance = instance_at_fe(instance, 0, budget)
@@ -583,18 +622,23 @@ def run_dsde(instance, population_size=24, generations=20, seed=None,
         objective_upper = np.maximum(np.asarray(reference, dtype=float), 1e-12)
     history, epsilon_history, nr_history = [], [], []
     fe_history = [fe]
-    archive = [{"id": hashlib.sha1(np.asarray(x, dtype=np.float64).tobytes()).hexdigest()[:12],
-                "x": x.copy(), "obj": o.copy(), "result": r}
-               for x, o, c, r in zip(X, obj, cv, results) if c == 0.0]
-    archive = _update_archive(archive, population_size)
-    history.append(normalized_hypervolume_2d(np.asarray([e["obj"] for e in archive]).reshape(-1, 2), objective_upper)
-                   if archive else 0.0)
-    _notify(on_event, "started", 0, fe, budget, history[-1], cv, obj, results,
-            archive, 0.0, 0, instance, generation_budget=generations,
+    search_archive = _update_archive(
+        [_archive_entry(x, r) for x, r, c in zip(X, results, cv) if c == 0.0],
+        population_size)
+    strict_initial, initial_strict_entries = _strict_archive_candidates(X, results, instance)
+    strict_archive = _update_archive(initial_strict_entries, population_size)
+    history.append(normalized_hypervolume_2d(
+        np.asarray([e["obj"] for e in strict_archive]).reshape(-1, 2), objective_upper)
+        if strict_archive else 0.0)
+    strict_initial_obj = np.asarray([[r["f1"], r["f2"]] for r in strict_initial]).reshape(-1, 2)
+    strict_initial_cv = np.asarray([r["CV"] for r in strict_initial])
+    _notify(on_event, "started", 0, fe, budget, history[-1], strict_initial_cv,
+            strict_initial_obj, strict_initial, strict_archive, 0.0, 0,
+            instance, generation_budget=iteration_budget,
             es_window=early_stopping_window,
             es_relative_threshold=early_stopping_threshold,
             maturity_fraction=maturity_fraction,
-            objective_upper=objective_upper)
+            objective_upper=objective_upper, strict_phase_start_fe=strict_start_fe)
     stopped_early = False
     local_search_stops = 0
     egecs_evaluations_total = 0
@@ -610,18 +654,44 @@ def run_dsde(instance, population_size=24, generations=20, seed=None,
     sigma_adapted = False
     elite = X[int(np.argmin(np.sum(obj, axis=1)))].copy()
     eta_history, beta_history, window_relaxation_history = [], [], []
-    for gen in range(1, generations + 1):
+    strict_phase_started = False
+    strict_phase_fe = 0
+    for gen in range(1, iteration_budget + 1):
         remaining = budget - fe
         if remaining <= 0: break
-        eps = _dcr(parts[:, 1], gen, generations, epsilon0)
-        eval_instance = instance_at_fe(instance, fe, budget)
-        progress = gen / max(1, generations)
+
+        # Re-score the current physical population with original windows at
+        # the exact boundary before strict candidates re-enter selection.
+        if fe >= strict_start_fe and not strict_phase_started:
+            strict_population = [_strict_route_evaluation(r, instance) for r in results]
+            if all(r is not None for r in strict_population):
+                results = strict_population
+                obj = np.asarray([[r["f1"], r["f2"]] for r in results])
+                cv = np.asarray([r["CV"] for r in results])
+                parts = _constraint_parts(results)
+                zmin = np.min(obj, axis=0)
+                epsilon0 = float(np.max(parts[:, 1], initial=0.0))
+                strict_phase_started = True
+                strict_population_entries = [
+                    _archive_entry(x, r) for x, r in zip(X, results)
+                    if is_strictly_feasible(r)]
+                strict_archive = _update_archive(
+                    [*strict_archive, *strict_population_entries], population_size)
+                # Never seed strict EGECS search with relaxed objective values.
+                search_archive = _update_archive(strict_population_entries, population_size)
+
+        eps = _dcr(parts[:, 1], fe, budget, epsilon0)
+        strict_regime = fe >= strict_start_fe
+        eval_instance = instance if strict_regime else instance_at_fe(instance, fe, budget)
+        progress = gen / max(1, iteration_budget)
         radius = _niche_radius(progress, dim, sigma)
         n_r = max(1, int(round(np.sqrt(dim) * max(0.0, 1.0-progress))))
         candidate_limit = min(population_size, remaining)
+        if not strict_regime:
+            candidate_limit = min(candidate_limit, strict_start_fe-fe)
         egecs_result = (generate_neighbors(
-            archive, eval_instance, rng, max_evaluations=candidate_limit//2,
-            use_es=use_es) if use_egecs and archive else {
+            search_archive, eval_instance, rng, max_evaluations=candidate_limit//2,
+            use_es=use_es) if use_egecs and search_archive else {
                 "candidates": [], "evaluations": 0, "stopped_early": False,
                 "candidates_generated": 0, "granular_candidates": 0,
                 "ejection_chain_candidates": 0,
@@ -646,6 +716,8 @@ def run_dsde(instance, population_size=24, generations=20, seed=None,
         trial_results = [*offspring_results, *egecs_results]
         trial_parts = _constraint_parts(trial_results)
         fe += len(trial_X)
+        if strict_regime:
+            strict_phase_fe += len(trial_X)
         XX = np.vstack((X, trial_X))
         OO = np.vstack((obj, trial_obj))
         CC = np.r_[cv, trial_cv]
@@ -658,16 +730,25 @@ def run_dsde(instance, population_size=24, generations=20, seed=None,
         results = [all_results[i] for i in selected]
         if len(trial_obj):
             zmin = np.minimum(zmin, np.min(trial_obj, axis=0))
-        # Archive all feasible evaluated candidates, then apply the same
-        # capacity-limited crowding pruning as ArchiveUpdate.m.
-        archive_pool = list(archive)
-        for i, x in enumerate(XX):
-            if CC[i] == 0.0:
-                archive_pool.append({
-                    "id": hashlib.sha1(np.asarray(x, dtype=np.float64).tobytes()).hexdigest()[:12],
-                    "x": x.copy(), "obj": OO[i].copy(), "result": all_results[i]})
-        archive = _update_archive(archive_pool, population_size)
-        hv = normalized_hypervolume_2d(np.asarray([e["obj"] for e in archive]).reshape(-1, 2), objective_upper) if archive else 0.0
+        search_pool = list(search_archive)
+        for x, result in zip(trial_X, trial_results):
+            if result["CV"] == 0.0:
+                search_pool.append(_archive_entry(x, result))
+        search_archive = _update_archive(search_pool, population_size)
+
+        if strict_regime:
+            strict_results = trial_results
+            strict_entries = [_archive_entry(x, r) for x, r in zip(trial_X, strict_results)
+                              if is_strictly_feasible(r)]
+        else:
+            strict_results, strict_entries = _strict_archive_candidates(
+                trial_X, trial_results, instance)
+        strict_archive = _update_archive(
+            [*strict_archive, *strict_entries], population_size)
+        hv = normalized_hypervolume_2d(
+            np.asarray([e["obj"] for e in strict_archive]).reshape(-1, 2), objective_upper)
+        if not strict_archive:
+            hv = 0.0
         history.append(hv)
         fe_history.append(fe)
         epsilon_history.append(eps); nr_history.append(n_r)
@@ -682,7 +763,7 @@ def run_dsde(instance, population_size=24, generations=20, seed=None,
         pnd = len(fronts[0])/max(1, len(X)) if fronts else 0.0
         if gen % 2 == 0 and not sigma_adapted:
             if pnd > 0.9 and roc_current < 1e-3:
-                sigma = float(np.floor(abs((generations/2.0)-gen)/3.0))
+                sigma = float(np.floor(abs((iteration_budget/2.0)-gen)/3.0))
                 sigma_adapted = True
         elite = X[int(np.argmin(np.sum(obj, axis=1)))].copy()
         eta_history.append(float(eta)); beta_history.append(float(beta))
@@ -694,10 +775,14 @@ def run_dsde(instance, population_size=24, generations=20, seed=None,
         if local_stopped:
             local_search_stops += 1
         local_stop_reason = egecs_result["stop_reason"]
+        notify_results = strict_results if strict_results else results
+        notify_obj = np.asarray([[r["f1"], r["f2"]] for r in notify_results]).reshape(-1, 2)
+        notify_cv = np.asarray([r["CV"] for r in notify_results])
         if use_egecs:
-            _notify(on_event, "egecs", gen, fe, budget, hv, cv, obj, results, archive,
+            _notify(on_event, "egecs", gen, fe, budget, hv, notify_cv, notify_obj,
+                    notify_results, strict_archive,
                     eps, radius, instance, egecs_evaluated=egecs_count,
-                    generation_budget=generations, es_window=early_stopping_window,
+                    generation_budget=iteration_budget, es_window=early_stopping_window,
                     es_relative_threshold=early_stopping_threshold,
                     maturity_fraction=maturity_fraction, sigma=sigma, n_r=n_r,
                     egecs_local_stopped=local_stopped,
@@ -706,10 +791,13 @@ def run_dsde(instance, population_size=24, generations=20, seed=None,
                     egecs_candidates=egecs_result["candidates_generated"],
                     egecs_granular_candidates=egecs_result["granular_candidates"],
                     egecs_chain_candidates=egecs_result["ejection_chain_candidates"],
-                    objective_upper=objective_upper)
-        _notify(on_event, "generation", gen, fe, budget, hv, cv, obj, results,
-                archive, eps, radius, instance, early_stopped=False,
-                stop_reason=None, generation_budget=generations,
+                    objective_upper=objective_upper,
+                    strict_phase_started=strict_phase_started,
+                    strict_phase_start_fe=strict_start_fe, strict_phase_fe=strict_phase_fe)
+        _notify(on_event, "generation", gen, fe, budget, hv, notify_cv,
+                notify_obj, notify_results, strict_archive,
+                eps, radius, instance, early_stopped=False,
+                stop_reason=None, generation_budget=iteration_budget,
                 es_window=early_stopping_window,
                 es_relative_threshold=early_stopping_threshold,
                 maturity_fraction=maturity_fraction, sigma=sigma, n_r=n_r,
@@ -719,12 +807,20 @@ def run_dsde(instance, population_size=24, generations=20, seed=None,
                 egecs_candidates=egecs_result["candidates_generated"],
                 egecs_granular_candidates=egecs_result["granular_candidates"],
                 egecs_chain_candidates=egecs_result["ejection_chain_candidates"],
-                objective_upper=objective_upper)
-    archive_results = [entry["result"] for entry in archive]
-    feasible = [r for r in results if r["CV"] == 0.0]
-    if not feasible: feasible = archive_results.copy()
+                objective_upper=objective_upper,
+                strict_phase_started=strict_phase_started,
+                strict_phase_start_fe=strict_start_fe, strict_phase_fe=strict_phase_fe)
+    if not strict_phase_started:
+        final_population = [_strict_route_evaluation(r, instance) for r in results]
+        if all(r is not None for r in final_population):
+            results = final_population
+            obj = np.asarray([[r["f1"], r["f2"]] for r in results])
+            cv = np.asarray([r["CV"] for r in results])
+    archive_results = [entry["result"] for entry in strict_archive]
+    feasible = archive_results.copy()
     return {"population": results, "feasible": feasible, "archive": archive_results,
-            "archive_solutions": archive,
+            "archive_solutions": strict_archive,
+            "strict_archive": archive_results,
             "objectives": obj, "cv": cv, "hv": history[-1], "hv_history": history,
             "epsilon_history": epsilon_history, "n_r_history": nr_history,
             "fe_history": fe_history,
@@ -734,6 +830,9 @@ def run_dsde(instance, population_size=24, generations=20, seed=None,
             "eta_history": eta_history, "beta_history": beta_history,
             "window_relaxation_history": window_relaxation_history,
             "decision_dimension": dim,
+            "strict_phase_started": strict_phase_started,
+            "strict_phase_start_fe": strict_start_fe,
+            "strict_phase_fe": strict_phase_fe,
             "FE": fe, "generations": completed_generations,
             "runtime_seconds": perf_counter() - started, "stopped_early": stopped_early,
             "egecs_local_search_stops": local_search_stops,

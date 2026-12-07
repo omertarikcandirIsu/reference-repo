@@ -45,12 +45,13 @@ def test_aimfcn6_dynamic_windows_expand_then_restore_at_final_twenty_percent():
                              / "Instance" / "Ca1-2,3,15.csv")
     original = instance.windows.copy()
     assert dynamic_window_relaxation(0, 100) > 0.49
-    assert dynamic_window_relaxation(80, 100) > 0.0
+    assert dynamic_window_relaxation(79, 100) > 0.0
+    assert dynamic_window_relaxation(80, 100) == 0.0
     assert dynamic_window_relaxation(81, 100) == 0.0
     expanded = instance_at_fe(instance, 0, 100)
     assert np.all(expanded.windows[:, 0] <= original[:, 0])
     assert np.all(expanded.windows[:, 1] >= original[:, 1])
-    assert np.array_equal(instance_at_fe(instance, 81, 100).windows, original)
+    assert np.array_equal(instance_at_fe(instance, 80, 100).windows, original)
     eta, beta, _ = _sigmoid_hde_parameters(0, 100)
     late_eta, late_beta, _ = _sigmoid_hde_parameters(81, 100)
     assert eta > late_eta

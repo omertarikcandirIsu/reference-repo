@@ -29,7 +29,9 @@ def test_dsde_hybrid_modes_report_feasibility_and_run_metrics(use_egecs, use_es)
     assert result["generations"] >= 1
     # Pareto ES ends a neighborhood pass only; it never stops the DSDE loop.
     assert not result["stopped_early"]
-    assert result["generations"] == 12
+    assert result["generations"] >= 12
+    assert result["strict_phase_started"]
+    assert result["strict_phase_fe"] > 0
     if use_egecs:
         assert result["egecs_evaluations"] > 0
         assert result["FE"] == 8 + 12*8
@@ -92,14 +94,13 @@ def test_egecs_uses_granular_ejection_chain_and_canonical_evaluations(monkeypatc
                         if c["kind"] == "ejection_chain"]
     assert chain_candidates
     assert all(c["candidate_routes"] != c["parent_routes"] for c in chain_candidates)
-    base_routes = tuple(tuple(r) for r in archive[0]["result"]["routes"]["drone_routes"])
     for candidate in generated["candidates"]:
         assert candidate["result"]["CV"] >= 0.0
         assert np.allclose(candidate["obj"], [candidate["result"]["f1"], candidate["result"]["f2"]])
         assert "truck_tours" in candidate["result"]["routes"]
         assert "satellite_arrival" in candidate["result"]["routes"]
-    assert any(tuple(tuple(r) for r in c["result"]["routes"]["drone_routes"]) != base_routes
-               for c in generated["candidates"])
+        parent_routes = tuple(tuple(r) for r in candidate["parent_routes"])
+        assert tuple(tuple(r) for r in candidate["result"]["routes"]["drone_routes"]) != parent_routes
 
     # EGECS-local ES stops after three unique feasible nondominated points.
     fake_points = iter([(1., 3.), (2., 2.), (3., 1.)])

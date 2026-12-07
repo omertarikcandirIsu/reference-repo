@@ -44,7 +44,9 @@ def _is_pickup(instance: Instance, ci: int) -> bool:
 
 def dynamic_window_relaxation(fe: int, max_fe: int) -> float:
     """Ca1_23_15_TW sigmoid window expansion, returning its ``y`` factor."""
-    if max_fe <= 0 or fe > 0.8 * max_fe:
+    # The ceil boundary is shared with DSDE's strict-stage transition, so no
+    # candidate evaluated at or beyond the final-20% threshold is relaxed.
+    if max_fe <= 0 or fe >= math.ceil(0.8 * max_fe):
         return 0.0
     ratio = 1.0 + math.exp(-15.0 * ((fe / (0.8 * max_fe)) - 0.5))
     return float(0.5 - 0.5 / ratio)
@@ -275,7 +277,8 @@ def _tour_distance(instance: Instance, depot: int, satellites: list[int]) -> flo
     nodes = [depot, *[d_count+s for s in satellites], depot]
     return float(sum(instance.truck_distance[a,b] for a,b in zip(nodes,nodes[1:])))
 
-def _simulate(instance: Instance, drone_routes: list[list[int]]) -> dict:
+def _simulate(instance: Instance, drone_routes: list[list[int]], *,
+              route_closure_violation: float = 0.0) -> dict:
     """Evaluate one decoded route set, including truck/drone synchronization."""
     s_count = instance.n_satellites
     open_routes, recovery_satellites = [], []
@@ -290,6 +293,13 @@ def _simulate(instance: Instance, drone_routes: list[list[int]]) -> dict:
     drone_routes = open_routes
     truck = _truck_plan(instance, drone_routes)
     cv_truck = cv_drone_capacity = cv_battery = cv_tw = 0.0
+    visits = np.zeros(instance.n_customers, dtype=int)
+    for route in drone_routes:
+        for node in route:
+            customer_index = int(node)-s_count
+            if 0 <= customer_index < instance.n_customers:
+                visits[customer_index] += 1
+    cv_coverage = float(np.sum(np.abs(visits-1)))
     drone_energy = 0.0
     energy_by_route = []
     flight_by_route = []
@@ -338,6 +348,7 @@ def _simulate(instance: Instance, drone_routes: list[list[int]]) -> dict:
         cv_drone_capacity += max(0.0, load-instance.drone_capacity)
         max_load = load
         now = starts.get(route_index, sat_ready[sat])
+        now_energy = float(sat_ready[sat])
         previous = sat
         energy = 0.0
         flight_time = 0.0
@@ -356,15 +367,21 @@ def _simulate(instance: Instance, drone_routes: list[list[int]]) -> dict:
                 arrival = depart+travel
                 wait = 0.0
                 now = depart
+                depart_e = max(now_energy, earliest-travel) if np.isfinite(earliest) else now_energy
+                arrival_e = depart_e+travel
+                wait_e = 0.0
             else:
                 wait = max(0.0, earliest-arrival) if np.isfinite(earliest) else 0.0
+                arrival_e = now_energy+travel
+                wait_e = max(0.0, earliest-arrival_e) if np.isfinite(earliest) else 0.0
             if np.isfinite(latest):
                 cv_tw += max(0.0, arrival-latest)
-            leg_energy = POWER_C*(5.0+load)**1.5*(distance/instance.drone_speed+wait/60.0)
+            leg_energy = POWER_C*(5.0+load)**1.5*(distance/instance.drone_speed+wait_e/60.0)
             energy += leg_energy
             battery -= leg_energy
             flight_time += travel+wait
             now = arrival+wait+instance.service[s_count+ci]
+            now_energy = arrival_e+wait_e+instance.service[s_count+ci]
             load_before_service = load
             if _is_pickup(instance, ci):
                 load += instance.demand[ci]
@@ -412,7 +429,9 @@ def _simulate(instance: Instance, drone_routes: list[list[int]]) -> dict:
           + drone_energy*instance.drone_energy_cost)
     constraints = {"truck_capacity": float(cv_truck),
                    "drone_capacity": float(cv_drone_capacity),
-                   "battery": float(cv_battery), "time_window": float(cv_tw)}
+                   "battery": float(cv_battery), "time_window": float(cv_tw),
+                   "customer_coverage": cv_coverage,
+                   "route_closure": float(route_closure_violation)}
     return {"f1": float(f1), "f2": float(f2),
             "FC": float(f1), "OC": float(f2),
             "CV": float(sum(constraints.values())), "constraints": constraints,
@@ -527,15 +546,42 @@ def evaluate_routes(drone_paths: list[list[int]], instance: Instance) -> dict:
     recovery marker; ``drone_paths`` retains it explicitly.
     """
     physical_routes = []
+    closure_violation = 0.0
     for path in drone_paths:
         route = list(map(int, path))
-        if len(route) < 3:
-            raise ValueError("a drone path must contain launch satellite, customer, and recovery satellite")
-        if route[0] >= instance.n_satellites or route[-1] >= instance.n_satellites:
-            raise ValueError("launch/recovery nodes must be satellite indexes")
+        if len(route) < 2 or not 0 <= route[0] < instance.n_satellites:
+            raise ValueError("drone paths must start at a valid launch satellite")
+        closed = 0 <= route[-1] < instance.n_satellites
+        if closed:
+            if len(route) < 3:
+                raise ValueError("a closed drone path must visit at least one customer")
+            customer_nodes = route[1:-1]
+            if route[-1] >= instance.n_satellites:
+                raise ValueError("recovery node must be a satellite")
+        else:
+            # Keep a customer-terminated path simulatable so closure becomes a
+            # positive CV component instead of silently inferring a valid end.
+            closure_violation += 1.0
+            customer_nodes = route[1:]
+        if any(node < instance.n_satellites
+               or node >= instance.n_satellites+instance.n_customers
+               for node in customer_nodes):
+            raise ValueError("drone paths may visit only customer nodes between satellites")
         physical_routes.append(route)
-    result = _simulate(instance, physical_routes)
+    result = _simulate(instance, physical_routes,
+                       route_closure_violation=closure_violation)
     return result
+
+
+def is_strictly_feasible(result: dict) -> bool:
+    """Whether a strict evaluation meets every hard and soft constraint."""
+    if float(result.get("CV", np.inf)) != 0.0:
+        return False
+    constraints = result.get("constraints", {})
+    mandatory = ("truck_capacity", "drone_capacity", "battery",
+                 "customer_coverage", "route_closure")
+    return all(float(constraints.get(name, 0.0)) <= 0.0 for name in mandatory) \
+        and float(constraints.get("time_window", 0.0)) <= 0.0
 
 
 def evaluate(x, instance: Instance) -> dict:

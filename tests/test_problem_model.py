@@ -3,7 +3,7 @@ from dataclasses import replace
 
 import numpy as np
 
-from problem import Instance, decode, evaluate, evaluate_routes
+from problem import Instance, decode, evaluate, evaluate_routes, is_strictly_feasible
 from problem.evaluation import POWER_C
 
 
@@ -46,6 +46,8 @@ def test_known_multistop_route_checks_sync_sigma_and_delivery_pickup_loads():
     assert [leg["load_before"] for leg in legs] == [3.0, 1.0, 1.5, .5]
     assert legs[1]["wait"] == 2.0  # customer TW wait consumes energy
     assert result["CV"] == 0.0
+    assert result["constraints"]["customer_coverage"] == 0.0
+    assert result["constraints"]["route_closure"] == 0.0
     assert route["energy"] < instance.battery
     assert route["battery_remaining"] > 0.0
 
@@ -130,6 +132,66 @@ def test_article_objectives_and_battery_constraint_coefficients():
     assert violated["CV"] > 0.0
 
 
+def _single_customer_load_instance(demand, customer_type):
+    return Instance(
+        name=f"load-{customer_type}-{demand}",
+        depot_xy=np.array([[0.0, 0.0]]),
+        satellite_xy=np.array([[0.0, 0.1]]),
+        customer_xy=np.array([[0.0, 0.2]]),
+        demand=np.array([float(demand)]),
+        windows=np.array([[0.0, 100.0]]),
+        service=np.zeros(2),
+        node_types=("depot", "sat", "cust"),
+        customer_types=(customer_type,),
+        truck_distance=np.array([[0.0, 0.1], [0.1, 0.0]]),
+        drone_distance=np.array([[0.0, 0.1], [0.1, 0.0]]),
+    )
+
+
+def test_customer_coverage_and_explicit_route_closure_reject_invalid_plans():
+    instance = _known_instance()
+    missing = evaluate_routes([[0, 2, 4, 0]], instance)
+    assert missing["constraints"]["customer_coverage"] == 1.0
+    assert missing["CV"] > 0.0
+
+    duplicated = evaluate_routes([[0, 2, 3, 4, 2, 0]], instance)
+    assert duplicated["constraints"]["customer_coverage"] == 1.0
+    assert duplicated["CV"] > 0.0
+
+    unclosed = evaluate_routes([[0, 2, 3, 4]], instance)
+    assert unclosed["constraints"]["route_closure"] == 1.0
+    assert unclosed["CV"] > 0.0
+
+
+def test_drone_load_flow_has_valid_boundary_and_rejects_capacity_overload():
+    valid_instance = _single_customer_load_instance(10.0, "pickup")
+    valid = evaluate_routes([[0, 1, 0]], valid_instance)
+    assert valid["CV"] == 0.0
+    assert valid["constraints"]["drone_capacity"] == 0.0
+    assert valid["drone_route_details"][0]["legs"][0]["load_after"] == 10.0
+
+    overloaded_instance = _single_customer_load_instance(10.1, "pickup")
+    overloaded = evaluate_routes([[0, 1, 0]], overloaded_instance)
+    assert overloaded["constraints"]["drone_capacity"] > 0.0
+    assert overloaded["CV"] > 0.0
+
+    overloaded_delivery = evaluate_routes(
+        [[0, 1, 0]], _single_customer_load_instance(10.1, "delivery"))
+    assert overloaded_delivery["constraints"]["drone_capacity"] > 0.0
+    assert overloaded_delivery["CV"] > 0.0
+
+    # Archive admission checks mandatory components directly, even if a
+    # malformed caller supplies an inconsistent aggregate CV value.
+    inconsistent = dict(valid)
+    inconsistent["constraints"] = dict(valid["constraints"], battery=0.1)
+    inconsistent["CV"] = 0.0
+    assert not is_strictly_feasible(inconsistent)
+    inconsistent_truck = dict(valid)
+    inconsistent_truck["constraints"] = dict(valid["constraints"], truck_capacity=0.1)
+    inconsistent_truck["CV"] = 0.0
+    assert not is_strictly_feasible(inconsistent_truck)
+
+
 def test_matlab_five_minute_delivery_prep_delays_launch_not_energy():
     instance = _known_instance()
     windows = instance.windows.copy()
@@ -161,3 +223,12 @@ def test_matlab_five_minute_delivery_prep_delays_launch_not_energy():
     assert with_prep["constraints"]["time_window"] == 17.0
     assert without_prep["constraints"]["time_window"] == 7.0
     assert np.isclose(with_prep["drone_energy"], without_prep["drone_energy"])
+
+    # Even when a later customer has a positive earliest window, msecond.m
+    # computes hover/wait energy from sat_ready rather than load_end.
+    base = _known_instance()
+    delayed_with_prep = evaluate_routes([[0, 2, 3, 4, 0]], base)
+    delayed_without_prep = evaluate_routes(
+        [[0, 2, 3, 4, 0]], replace(base, satellite_load_time=0.0))
+    assert np.isclose(
+        delayed_with_prep["drone_energy"], delayed_without_prep["drone_energy"])

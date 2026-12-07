@@ -117,13 +117,36 @@ def _signature(routes):
     return tuple(tuple(int(node) for node in route) for route in routes["drone_routes"])
 
 
-def _ejection_orders(route_customers, granular, max_depth=3):
+def _route_within_capacity(route_customers, instance):
+    """Return True if a customer-index route respects drone_capacity."""
+    if instance is None:
+        return True
+    delivery_load = sum(
+        float(instance.demand[ci])
+        for ci in route_customers
+        if instance.customer_types[ci].strip().lower() != "pickup"
+    )
+    if delivery_load > instance.drone_capacity + 1e-9:
+        return False
+    load = delivery_load
+    for ci in route_customers:
+        if instance.customer_types[ci].strip().lower() == "pickup":
+            load += float(instance.demand[ci])
+        else:
+            load -= float(instance.demand[ci])
+        if load > instance.drone_capacity + 1e-9:
+            return False
+    return True
+
+
+def _ejection_orders(route_customers, granular, max_depth=3, instance=None):
     """Yield flattened orders from granular links in an ejection chain.
 
     Each yielded order is backed by a route-level transfer: a customer moves
     into a granular neighbor's position, that neighbor is ejected to another
     granular link, and the final ejection is closed into the source route.
     """
+    expected_count = sum(len(r) for r in route_customers)
     for source_idx, source in enumerate(route_customers):
         if not source:
             continue
@@ -159,18 +182,33 @@ def _ejection_orders(route_customers, granular, max_depth=3):
                         next_options = [(r, node) for r, route in enumerate(routes)
                                         if r != current_target for node in route
                                         if node in granular.get(ejected, ())]
-                        if not next_options:
-                            routes[source_idx].append(ejected)
-                            yield [node for route in routes for node in route]
-                            break
-                        if _ == max_depth-1:
+                        if not next_options or _ == max_depth - 1:
                             # Close the chain by reinserting the last ejected
                             # customer into the source route.
                             routes[source_idx].append(ejected)
-                            yield [node for route in routes for node in route]
+                            flat = [node for route in routes for node in route]
+                            if (len(flat) == expected_count
+                                    and len(set(flat)) == expected_count
+                                    and all(_route_within_capacity(r, instance) for r in routes)):
+                                yield flat
                             break
                         current_target, current_anchor = next_options[0]
                         moving = ejected
+
+
+def _iter_proposals(route_customers, granular, order, instance):
+    """Lazily yield (candidate_order, candidate_kind) on demand."""
+    for candidate_order in _ejection_orders(route_customers, granular, max_depth=3, instance=instance):
+        if len(candidate_order) == instance.n_customers:
+            yield candidate_order, "ejection_chain"
+    # Use granular links to open transfers when the decoded plan currently
+    # has one sortie or a chain could not be formed between distinct routes.
+    for ci in order:
+        for cj in granular.get(ci, ()):
+            moved = [v for v in order if v != ci]
+            pos = moved.index(cj) if cj in moved else len(moved)
+            moved.insert(pos, ci)
+            yield moved, "granular"
 
 
 def generate_neighbors(archive, instance, rng, top_k=None, *, max_evaluations=8,
@@ -200,19 +238,8 @@ def generate_neighbors(archive, instance, rng, top_k=None, *, max_evaluations=8,
 
         # ES counts only newly evaluated local candidates. Existing archive
         # elites seed the moves but never count as newly discovered options.
-        proposals = []
-        for candidate_order in _ejection_orders(route_customers, granular, max_depth=3):
-            if len(candidate_order) == instance.n_customers:
-                proposals.append((candidate_order, "ejection_chain"))
-        # Use granular links to open transfers when the decoded plan currently
-        # has one sortie or a chain could not be formed between distinct routes.
-        for ci in order:
-            for cj in granular.get(ci, ()):
-                moved = [v for v in order if v != ci]
-                pos = moved.index(cj) if cj in moved else len(moved)
-                moved.insert(pos, ci)
-                proposals.append((moved, "granular"))
-        for candidate_order, candidate_kind in proposals:
+        for candidate_order, candidate_kind in _iter_proposals(
+                route_customers, granular, order, instance):
             if len(candidates) >= max_evaluations:
                 break
             child = (_aimfcn6_genes_for_order(candidate_order, parent, instance)
