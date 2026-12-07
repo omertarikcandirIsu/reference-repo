@@ -3,15 +3,97 @@ from __future__ import annotations
 
 from functools import lru_cache
 from itertools import product, permutations
+import math
+from dataclasses import replace
 import numpy as np
 from .instance import Instance
 
 POWER_C = 9.81**3 / np.sqrt(2 * 1.225 * (np.pi * 10.0**2) * 4)
-SATELLITE_LOAD_MIN = 0.0  # Article 2 standard benchmark setting: theta = 0
+SATELLITE_LOAD_MIN = 5.0  # PlatEMO time_violate.m: minutes per delivery parcel
+
+
+def objective_normalization_upper(instance: Instance) -> np.ndarray:
+    """Return a deterministic feasible-objective upper bound for one instance.
+
+    The bound is independent of the run, seed, and algorithm variant. At most
+    one drone sortie can be assigned per customer; each feasible sortie uses
+    no more than the battery capacity. Truck delivery tasks are bounded by
+    splitting every delivery customer's demand into truck-capacity chunks.
+    Every truck tour edge is bounded by the largest edge in the instance.
+    A small margin keeps an attainable boundary point strictly below HV ref 1.
+    """
+    n_customers = instance.n_customers
+    delivery_tasks = sum(
+        math.ceil(float(demand) / instance.truck_capacity)
+        for demand, kind in zip(instance.demand, instance.customer_types)
+        if kind.strip().lower() == "delivery" and demand > 0.0
+    )
+    max_truck_edge = float(np.max(instance.truck_distance, initial=0.0))
+    truck_distance_upper = 2.0 * delivery_tasks * max_truck_edge
+    f1_upper = (delivery_tasks * instance.truck_cost
+                + n_customers * instance.drone_cost)
+    f2_upper = (truck_distance_upper * instance.truck_distance_cost
+                + n_customers * instance.battery * instance.drone_energy_cost)
+    margin = 1.0 + 1e-9
+    return np.maximum(np.asarray([f1_upper, f2_upper]) * margin, 1e-12)
 
 
 def _is_pickup(instance: Instance, ci: int) -> bool:
     return instance.customer_types[ci].strip().lower() == "pickup"
+
+
+def dynamic_window_relaxation(fe: int, max_fe: int) -> float:
+    """Ca1_23_15_TW sigmoid window expansion, returning its ``y`` factor."""
+    if max_fe <= 0 or fe > 0.8 * max_fe:
+        return 0.0
+    ratio = 1.0 + math.exp(-15.0 * ((fe / (0.8 * max_fe)) - 0.5))
+    return float(0.5 - 0.5 / ratio)
+
+
+def instance_at_fe(instance: Instance, fe: int, max_fe: int) -> Instance:
+    """Build the evaluation view whose windows are relaxed at this FE point."""
+    y = dynamic_window_relaxation(fe, max_fe)
+    if y == 0.0:
+        return instance
+    windows = np.asarray(instance.windows, dtype=float).copy()
+    windows[:, 0] *= 1.0-y
+    windows[:, 1] *= 1.0+y
+    return replace(instance, windows=windows)
+
+
+def aimfcn6_priority_features(instance: Instance) -> np.ndarray:
+    """Return aimFcn6's six customer features in its original column order."""
+    n = instance.n_customers
+    if n == 0:
+        return np.empty((0, 6), dtype=float)
+    windows = np.asarray(instance.windows, dtype=float)
+    starts, ends = windows[:, 0], windows[:, 1]
+    centers = (starts+ends)/2.0
+    widths = ends-starts
+    sat_dist = instance.drone_distance[instance.n_satellites:, :instance.n_satellites]
+    nearest = np.argmin(sat_dist, axis=1)
+    min_dist = sat_dist[np.arange(n), nearest]
+    travel = 60.0*min_dist/instance.drone_speed
+    slack = ends-(starts+travel)
+    demand = np.asarray(instance.demand, dtype=float)
+    load_sensitivity = (5.0+demand)**1.5*min_dist
+
+    def minmax(values):
+        values = np.nan_to_num(np.asarray(values, dtype=float), nan=0.0,
+                               posinf=0.0, neginf=0.0)
+        span = float(np.max(values)-np.min(values)) if values.size else 0.0
+        return (values-np.min(values))/(span+np.finfo(float).eps)
+
+    max_width = float(np.max(np.nan_to_num(widths, nan=0.0, posinf=0.0)))
+    max_demand = float(np.max(demand)) if demand.size else 0.0
+    return np.column_stack((
+        minmax(centers),
+        np.nan_to_num(widths, nan=0.0, posinf=0.0)/(max_width+np.finfo(float).eps),
+        minmax(min_dist),
+        demand/(max_demand+np.finfo(float).eps),
+        minmax(slack),
+        minmax(load_sensitivity),
+    ))
 
 
 def _return_satellite(instance: Instance, customer_node: int) -> int:
@@ -347,18 +429,34 @@ def _simulate(instance: Instance, drone_routes: list[list[int]]) -> dict:
 
 
 def decode(x, instance: Instance) -> dict:
-    """Decode random keys through feasible insertion into multi-stop sorties.
+    """Decode the 10-gene aimFcn6 strategy representation into drone routes.
 
-    Like aimFcn10/instert_cus, every priority-ordered customer is first tried
-    at all insertion positions in existing satellite sorties. New sorties are
-    opened only if insertion is infeasible or more costly under the penalized
-    objective. The route is `[satellite_index, customer_node, ...]`.
+    Genes 1--6 weight aimFcn6's customer features, 7--8 parameterize its
+    sinusoidal tie-break, 9 chooses the local relocate depth, and 10 is the
+    reserved (unused in the reference aimFcn6) strategy slot. For compatibility
+    with direct callers, an ``n_customers`` vector remains accepted as legacy
+    random keys when its length is not ten.
     """
     x = np.asarray(x, dtype=float).reshape(-1)
-    if x.size < instance.n_customers:
-        raise ValueError(f"x must contain at least {instance.n_customers} customer keys")
-    keys = np.clip(x[:instance.n_customers], 0.0, 1.0)
-    order = np.argsort(keys, kind="stable")
+    n = instance.n_customers
+    if x.size == 10:
+        genes = np.clip(x, 0.0, 1.0)
+        weights = np.exp(genes[:6]-np.max(genes[:6]))
+        weights /= np.sum(weights)
+        features = aimfcn6_priority_features(instance)
+        score = features @ weights
+        index = np.arange(1, n+1, dtype=float)
+        score += 0.1*np.sin(2.0*np.pi*(index/n*genes[6]+genes[7]))
+        order = np.argsort(score, kind="stable")
+        ls_level = genes[8]
+        ls_passes = 3 if ls_level < 1/3 else 5 if ls_level < 2/3 else 10
+        decoder_name = "aimFcn6"
+    elif x.size == n and n != 10:
+        order = np.argsort(np.clip(x, 0.0, 1.0), kind="stable")
+        ls_passes = 0
+        decoder_name = "legacy_random_keys"
+    else:
+        raise ValueError(f"DSDE genotype must have 10 genes (received {x.size})")
     routes: list[list[int]] = []
     s_count = instance.n_satellites
 
@@ -384,7 +482,41 @@ def decode(x, instance: Instance) -> dict:
             candidates.append((score, candidate_routes))
         _, routes = min(candidates, key=lambda item: item[0])
 
-    return _simulate(instance, routes)["routes"]
+    best_result = _simulate(instance, routes)
+    # aimFcn6 performs a bounded first-improvement 1-0 relocate search inside
+    # each sortie. Every candidate is re-evaluated through the full two-echelon
+    # evaluator, preserving load, return-satellite, truck, and sync constraints.
+    for _ in range(ls_passes):
+        improved = False
+        for route_idx, route in enumerate(routes):
+            for old_pos in range(1, len(route)):
+                node = route[old_pos]
+                for new_pos in range(1, len(route)+1):
+                    if new_pos == old_pos:
+                        continue
+                    trial = [r.copy() for r in routes]
+                    moved = trial[route_idx].pop(old_pos)
+                    trial[route_idx].insert(new_pos, moved)
+                    candidate = _simulate(instance, trial)
+                    better = (candidate["CV"] < best_result["CV"]-1e-9 or
+                              (abs(candidate["CV"]-best_result["CV"]) <= 1e-9 and
+                               candidate["f1"]+candidate["f2"] <
+                               best_result["f1"]+best_result["f2"]-1e-9))
+                    if better:
+                        routes, best_result = trial, candidate
+                        improved = True
+                        break
+                if improved:
+                    break
+            if improved:
+                break
+        if not improved:
+            break
+    decoded = best_result["routes"]
+    decoded.update(decoder=decoder_name, decision_dimension=int(x.size),
+                   customer_order=[int(ci) for ci in order],
+                   local_search_passes=ls_passes)
+    return decoded
 
 
 def evaluate_routes(drone_paths: list[list[int]], instance: Instance) -> dict:
@@ -411,4 +543,6 @@ def evaluate(x, instance: Instance) -> dict:
     routes = decode(x, instance)
     result = _simulate(instance, routes["drone_routes"])
     result["routes"] = routes
+    result["decision_dimension"] = routes["decision_dimension"]
+    result["decoder"] = routes["decoder"]
     return result

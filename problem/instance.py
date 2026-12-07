@@ -30,9 +30,9 @@ class Instance:
     battery: float = 550.0
     truck_cost: float = 12.5
     drone_cost: float = 3.36
-    truck_distance_cost: float = 0.01286  # Article 2, Eq. (2), $/km
-    drone_energy_cost: float = 0.0001     # Article 2, Eq. (2), $/Wh
-    satellite_load_time: float = 0.0       # Article 2 standard setting theta=0, min/delivery
+    truck_distance_cost: float = 0.1286   # PlatEMO mfirst.m coefficient
+    drone_energy_cost: float = 0.001      # PlatEMO msecond.m coefficient
+    satellite_load_time: float = 5.0      # time_violate.m: minutes per outbound parcel
 
     @property
     def n_depots(self): return len(self.depot_xy)

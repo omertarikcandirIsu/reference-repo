@@ -12,7 +12,8 @@ from time import perf_counter
 import numpy as np
 
 from metrics.hv import normalized_hypervolume_2d
-from problem.evaluation import POWER_C, evaluate
+from problem.evaluation import (POWER_C, evaluate, instance_at_fe,
+                               objective_normalization_upper)
 from .egecs import generate_neighbors
 
 
@@ -21,7 +22,7 @@ class DSDE:
     population_size: int = 24
     generations: int = 20
     seed: int | None = None
-    cr: float = 0.9
+    cr: float = 1.0
     f: float = 0.5
     reference: tuple[float, float] | None = None
     use_egecs: bool = False
@@ -70,6 +71,68 @@ def _niche_radius(progress, dimension, sigma):
     else:
         gaussian = np.exp(-((progress-mu)**2)/(2.0*sigma**2))
     return float(max(1, dimension)**(1.0/3.0) * (1.0-gaussian))
+
+
+def _sigmoid_hde_parameters(fe, max_fe):
+    """Sigmoid eta/beta schedule used by Ca1_23_15_TW.Evaluation."""
+    if max_fe <= 0:
+        return 0.0, 1.0, 0.0
+    ratio = 1.0 + np.exp(-15.0*((float(fe)/(0.8*max_fe))-0.5))
+    y = 0.5-0.5/ratio
+    if fe > 0.8*max_fe:
+        y = 0.0
+    eta = float(1.0-1.0/ratio)
+    beta = float(1.0-y)
+    return eta, beta, float(y)
+
+
+def _guide_decisions(X, elite, fe, max_fe, rng):
+    """Apply the reference's two sigmoid-controlled decision adjustments."""
+    X = np.asarray(X, dtype=float).copy()
+    if not len(X):
+        eta, beta, y = _sigmoid_hde_parameters(fe, max_fe)
+        return X, eta, beta, y
+    eta, beta, y = _sigmoid_hde_parameters(fe, max_fe)
+    count = int(round(len(X)*eta))
+    order = rng.permutation(len(X))
+    method1, method2 = order[:count], order[count:]
+    if len(method1):
+        perturbation = rng.random((len(method1), X.shape[1]))-0.5
+        X[method1] += eta*perturbation*(np.asarray(elite)-0.5)
+    if len(method2):
+        difference = np.asarray(elite)-X[method2]
+        X[method2] += beta*np.abs(difference)*difference
+    X = np.clip(X, 0.0, 1.0)
+    row_min = np.min(X, axis=1, keepdims=True)
+    row_span = np.max(X, axis=1, keepdims=True)-row_min
+    X = np.divide(X-row_min, row_span, out=np.zeros_like(X), where=row_span > 0.0)
+    return X, eta, beta, y
+
+
+def _tournament_mating(cv, rng):
+    """Binary tournament over the summed constraint violation."""
+    cv = np.asarray(cv, dtype=float)
+    n = len(cv)
+    contenders = rng.integers(0, n, size=(n, 2))
+    winners = np.where(cv[contenders[:, 0]] <= cv[contenders[:, 1]],
+                       contenders[:, 0], contenders[:, 1])
+    return winners
+
+
+def _neighbor_indices(obj, mating, zmin, rng, neighborhood_size=10):
+    """Choose two parents from each mating member's objective-angle neighbors."""
+    selected_obj = np.asarray(obj, dtype=float)[mating]
+    shifted = selected_obj-np.asarray(zmin, dtype=float)
+    norms = np.linalg.norm(shifted, axis=1, keepdims=True)
+    normalized = np.divide(shifted, norms, out=np.zeros_like(shifted), where=norms > 0.0)
+    cosine = normalized@normalized.T
+    cosine -= 3.0*np.eye(len(mating))
+    k = min(max(2, int(neighborhood_size)), len(mating))
+    neighbors = np.argsort(-cosine, axis=1, kind="stable")[:, :k]
+    parents = np.empty((len(mating), 2), dtype=int)
+    for i, row in enumerate(neighbors):
+        parents[i] = rng.choice(row, size=2, replace=len(row) < 2)
+    return parents
 
 
 def _dcr(cv, generation, generations, epsilon0=None):
@@ -162,50 +225,68 @@ def _select(X, obj, cv, n, eps, n_r, niche_radius=np.inf, constraint_parts=None)
 
 
 def _offspring(X, obj, cv, eps, gen, generations, rng, cr, scale,
-               constraint_parts=None):
-    """Two-stage elite-incentivized / elite-attracted hybrid DE.
+               constraint_parts=None, zmin=None):
+    """PlatEMO-style tournament + objective-neighbor DE/current-to-rand.
 
-    Elite priority ranks stimulate early exploration; the attraction share
-    and strength increase with progress before standard DE crossover.
+    ``epsilon`` is used by environmental selection; mating tournaments use
+    total CV as in DSDE.m, then the two differential parents are sampled from
+    objective-angle neighbors.
     """
     n, dim = X.shape
-    parts = np.asarray(constraint_parts if constraint_parts is not None else cv)
-    if parts.ndim == 1:
-        feasible = np.flatnonzero(parts <= eps)
-    else:
-        feasible = np.flatnonzero((parts[:, 0] <= 0.0) & (parts[:, 1] <= eps))
-    pool = feasible if len(feasible) else np.arange(n)
-    elite = pool[np.argmin(np.sum(obj[pool], axis=1))]
-    trial = np.empty_like(X)
-    progress = min(1.0, gen / max(1, generations))
-    eta = 1.0 - progress  # fraction receiving elite-incentivized mutation
-    u = 0.5 + 0.5 * progress  # dynamic incentive participation/intensity
-    beta = progress  # elite-attraction strength
-    elite_order = np.argsort(np.sum(obj[pool], axis=1), kind="stable")
-    ranked = pool[elite_order]
-    incentive_n = int(round(eta * n))
-    incentive_set = set(rng.choice(n, size=incentive_n, replace=False).tolist()) if incentive_n else set()
-    for i in range(n):
-        ids = rng.choice(np.delete(np.arange(n), i), size=3, replace=n-1 < 3)
-        r1, r2, r3 = X[ids]
-        if i in incentive_set:
-            # Incentivize dimensions according to a randomly sampled elite's
-            # customer priority pattern, while preserving the DE difference.
-            guide = int(rng.choice(ranked))
-            priority = np.argsort(X[guide], kind="stable")
-            participation = rng.random(dim) < u
-            incentive = np.zeros(dim)
-            if dim:
-                incentive[priority] = np.linspace(1.0, 0.0, dim, endpoint=False)
-            mutant = r1 + scale * (r2-r3) + scale * u * participation * incentive * (X[guide]-X[i])
-        else:
-            mutant = X[i] + beta * (X[elite]-X[i]) + scale * (r1-r2)
-        mask = rng.random(dim) < cr
-        mask[rng.integers(dim)] = True
-        trial[i] = np.where(mask, mutant, X[i])
-    # Reflection preserves variation at the [0,1] random-key bounds.
-    trial = np.mod(trial, 2.0)
-    return np.clip(trial, 0.0, 1.0)
+    mating = _tournament_mating(cv, rng)
+    zmin = np.min(obj, axis=0) if zmin is None else np.asarray(zmin, dtype=float)
+    neighbors = _neighbor_indices(obj, mating, zmin, rng)
+    parent1 = X[mating]
+    parent2 = X[mating[neighbors[:, 0]]]
+    parent3 = X[mating[neighbors[:, 1]]]
+    mutant = parent1 + scale * (parent2-parent3)
+    mask = rng.random((n, dim)) < cr
+    # OperatorDE.m does not force one coordinate to cross.
+    trial = np.where(mask, mutant, parent1)
+    trial = np.clip(trial, 0.0, 1.0)
+    # Polynomial mutation, eta_m=20 and per-coordinate probability 1/D.
+    mutate = rng.random((n, dim)) < (1.0/max(1, dim))
+    u = rng.random((n, dim))
+    lower_delta = trial
+    upper_delta = 1.0-trial
+    delta = np.where(
+        u <= 0.5,
+        (2*u+(1-2*u)*(1-lower_delta)**21)**(1.0/21.0)-1.0,
+        1.0-(2*(1-u)+2*(u-0.5)*(1-upper_delta)**21)**(1.0/21.0))
+    trial = np.where(mutate, np.clip(trial+delta, 0.0, 1.0), trial)
+    return trial
+
+
+def _update_archive(entries, capacity):
+    """Keep a feasible nondominated archive capped with reference niche pruning."""
+    unique = []
+    seen_x = set()
+    for entry in entries:
+        key = np.asarray(entry["x"], dtype=np.float64).tobytes()
+        if key not in seen_x:
+            seen_x.add(key)
+            unique.append(entry)
+    if not unique:
+        return []
+    obj = np.asarray([e["obj"] for e in unique], dtype=float)
+    keep = [i for i, point in enumerate(obj) if not np.any(
+        np.all(obj <= point, axis=1) & np.any(obj < point, axis=1))]
+    unique = [unique[i] for i in keep]
+    if len(unique) <= capacity:
+        return unique
+    values = np.asarray([e["obj"] for e in unique], dtype=float)
+    lo, hi = values.min(axis=0), values.max(axis=0)
+    scaled = (values-lo)/np.where(hi > lo, hi-lo, 1.0)
+    distances = np.linalg.norm(scaled[:, None, :]-scaled[None, :, :], axis=2)
+    np.fill_diagonal(distances, np.inf)
+    while len(unique) > capacity:
+        d = np.sort(distances, axis=1)
+        radius = d[:, min(2, d.shape[1]-1)]
+        score = 1.0-np.prod(np.minimum(d/max(float(np.mean(radius)), 1e-12), 1.0), axis=1)
+        remove = int(np.argmax(score))
+        unique.pop(remove)
+        distances = np.delete(np.delete(distances, remove, axis=0), remove, axis=1)
+    return unique
 
 
 def _live_route(result, instance):
@@ -382,7 +463,7 @@ def _notify(on_event, event_type, generation, fe, budget, hv, cv, obj, results,
             sigma=0.0, n_r=None, egecs_local_stopped=False,
             egecs_stop_reason=None, egecs_local_front=None,
             egecs_candidates=0, egecs_granular_candidates=0,
-            egecs_chain_candidates=0):
+            egecs_chain_candidates=0, objective_upper=None):
     if on_event is None: return
     feasible_front = []
     seen_objectives = set()
@@ -426,6 +507,9 @@ def _notify(on_event, event_type, generation, fe, budget, hv, cv, obj, results,
         "cv_mean": float(np.mean(cv)) if len(cv) else None,
         "epsilon": float(epsilon), "nr": float(nr),
         "sigma": float(sigma), "n_r": None if n_r is None else int(n_r),
+        "hv_normalization_upper": (None if objective_upper is None
+                                   else np.asarray(objective_upper, dtype=float).tolist()),
+        "hv_reference": [1.0, 1.0],
         "pareto_front": feasible_front, "early_stopped": bool(early_stopped),
         "stop_reason": stop_reason,
         "egecs_evaluated": int(egecs_evaluated),
@@ -466,7 +550,7 @@ def _notify(on_event, event_type, generation, fe, budget, hv, cv, obj, results,
 
 
 def run_dsde(instance, population_size=24, generations=20, seed=None,
-             cr=0.9, f=0.5, reference=None, *, use_egecs=False,
+             cr=1.0, f=0.5, reference=None, *, use_egecs=False,
              use_es=False, early_stopping_window=8,
              early_stopping_threshold=0.00005, maturity_fraction=0.60,
              max_fe=None, on_event=None):
@@ -482,13 +566,19 @@ def run_dsde(instance, population_size=24, generations=20, seed=None,
     if budget < population_size: raise ValueError("max_fe must cover initial population")
     started = perf_counter()
     rng = np.random.default_rng(seed)
-    dim = instance.n_customers
+    dim = 10
     X = rng.random((population_size, dim))
-    obj, cv, results = _evaluate(X, instance)
     fe = population_size
+    eval_instance = instance_at_fe(instance, 0, budget)
+    X, initial_eta, initial_beta, initial_y = _guide_decisions(
+        X, np.full(dim, 0.5), 0, budget, rng)
+    obj, cv, results = _evaluate(X, eval_instance)
     parts = _constraint_parts(results)
+    zmin = np.min(obj, axis=0)
     epsilon0 = float(np.max(parts[:, 1], initial=0.0))
-    objective_upper = np.maximum(np.max(obj, axis=0), 1e-12)
+    # Fixed per-instance bounds make normalized HV comparable across seeds
+    # and variants. Only an explicit caller override can change the bounds.
+    objective_upper = objective_normalization_upper(instance)
     if reference is not None:
         objective_upper = np.maximum(np.asarray(reference, dtype=float), 1e-12)
     history, epsilon_history, nr_history = [], [], []
@@ -496,18 +586,15 @@ def run_dsde(instance, population_size=24, generations=20, seed=None,
     archive = [{"id": hashlib.sha1(np.asarray(x, dtype=np.float64).tobytes()).hexdigest()[:12],
                 "x": x.copy(), "obj": o.copy(), "result": r}
                for x, o, c, r in zip(X, obj, cv, results) if c == 0.0]
-    if archive:
-        ao = np.asarray([e["obj"] for e in archive])
-        keep = [i for i, p in enumerate(ao) if not np.any(
-            np.all(ao <= p, axis=1) & np.any(ao < p, axis=1))]
-        archive = [archive[i] for i in keep]
+    archive = _update_archive(archive, population_size)
     history.append(normalized_hypervolume_2d(np.asarray([e["obj"] for e in archive]).reshape(-1, 2), objective_upper)
                    if archive else 0.0)
     _notify(on_event, "started", 0, fe, budget, history[-1], cv, obj, results,
             archive, 0.0, 0, instance, generation_budget=generations,
             es_window=early_stopping_window,
             es_relative_threshold=early_stopping_threshold,
-            maturity_fraction=maturity_fraction)
+            maturity_fraction=maturity_fraction,
+            objective_upper=objective_upper)
     stopped_early = False
     local_search_stops = 0
     egecs_evaluations_total = 0
@@ -517,19 +604,23 @@ def run_dsde(instance, population_size=24, generations=20, seed=None,
     sigma = 0.0
     sigma_history = []
     radius_history = []
-    previous_mean = None
+    previous_mean = 1.0
+    roc_current = float("inf")
     previous_X = X.copy()
     sigma_adapted = False
+    elite = X[int(np.argmin(np.sum(obj, axis=1)))].copy()
+    eta_history, beta_history, window_relaxation_history = [], [], []
     for gen in range(1, generations + 1):
         remaining = budget - fe
         if remaining <= 0: break
         eps = _dcr(parts[:, 1], gen, generations, epsilon0)
+        eval_instance = instance_at_fe(instance, fe, budget)
         progress = gen / max(1, generations)
         radius = _niche_radius(progress, dim, sigma)
         n_r = max(1, int(round(np.sqrt(dim) * max(0.0, 1.0-progress))))
         candidate_limit = min(population_size, remaining)
         egecs_result = (generate_neighbors(
-            archive, instance, rng, max_evaluations=candidate_limit//2,
+            archive, eval_instance, rng, max_evaluations=candidate_limit//2,
             use_es=use_es) if use_egecs and archive else {
                 "candidates": [], "evaluations": 0, "stopped_early": False,
                 "candidates_generated": 0, "granular_candidates": 0,
@@ -540,8 +631,10 @@ def run_dsde(instance, population_size=24, generations=20, seed=None,
         egecs_evaluations_total += egecs_count
         offspring_count = candidate_limit - egecs_count
         offspring_X = _offspring(X, obj, cv, eps, gen, generations, rng, cr, f,
-                                 constraint_parts=parts)[:offspring_count]
-        offspring_obj, offspring_cv, offspring_results = _evaluate(offspring_X, instance) if len(offspring_X) else (
+                                 constraint_parts=parts, zmin=zmin)[:offspring_count]
+        offspring_X, eta, beta, window_relaxation = _guide_decisions(
+            offspring_X, elite, fe, budget, rng)
+        offspring_obj, offspring_cv, offspring_results = _evaluate(offspring_X, eval_instance) if len(offspring_X) else (
             np.empty((0, 2)), np.empty(0), [])
         egecs_X = [candidate["x"] for candidate in egecs_candidates]
         egecs_results = [candidate["result"] for candidate in egecs_candidates]
@@ -563,41 +656,37 @@ def run_dsde(instance, population_size=24, generations=20, seed=None,
         X, obj, cv = XX[selected], OO[selected], CC[selected]
         parts = PP[selected]
         results = [all_results[i] for i in selected]
-        # Archive all feasible evaluated candidates, then retain the unique
-        # objective nondominated front and one representative per genotype.
+        if len(trial_obj):
+            zmin = np.minimum(zmin, np.min(trial_obj, axis=0))
+        # Archive all feasible evaluated candidates, then apply the same
+        # capacity-limited crowding pruning as ArchiveUpdate.m.
+        archive_pool = list(archive)
         for i, x in enumerate(XX):
-            if CC[i] == 0.0 and not any(np.array_equal(x, e["x"]) for e in archive):
-                archive.append({
+            if CC[i] == 0.0:
+                archive_pool.append({
                     "id": hashlib.sha1(np.asarray(x, dtype=np.float64).tobytes()).hexdigest()[:12],
                     "x": x.copy(), "obj": OO[i].copy(), "result": all_results[i]})
-        if archive:
-            ao = np.asarray([e["obj"] for e in archive])
-            keep = [i for i, p in enumerate(ao) if not np.any(
-                np.all(ao <= p, axis=1) & np.any(ao < p, axis=1))]
-            archive = [archive[i] for i in keep]
-        if len(OO):
-            objective_upper = np.maximum(objective_upper, np.max(OO, axis=0))
+        archive = _update_archive(archive_pool, population_size)
         hv = normalized_hypervolume_2d(np.asarray([e["obj"] for e in archive]).reshape(-1, 2), objective_upper) if archive else 0.0
         history.append(hv)
         fe_history.append(fe)
         epsilon_history.append(eps); nr_history.append(n_r)
         radius_history.append(radius)
-        mean_obj = np.mean(obj, axis=0)
-        if previous_mean is not None:
-            roc = float(np.linalg.norm(mean_obj-previous_mean) / max(np.linalg.norm(previous_mean), 1e-12))
-            convergence_history.append(roc)
-        previous_mean = mean_obj
+        mean_obj = float(np.mean(np.sum(obj, axis=1)))
+        if gen % 2 == 0:
+            roc_current = float(abs(mean_obj-previous_mean) / max(abs(previous_mean), 1e-12))
+            convergence_history.append(roc_current)
+            previous_mean = mean_obj
         movement_history.append(float(np.mean(np.linalg.norm(X-previous_X, axis=1))))
-        fronts = _fronts(obj, parts[:, 0], parts[:, 1], eps, X, radius)
+        fronts = _fronts(obj, np.zeros(len(obj)), np.zeros(len(obj)), 0.0)
         pnd = len(fronts[0])/max(1, len(X)) if fronts else 0.0
-        if not sigma_adapted and len(convergence_history) >= 2:
-            if pnd > 0.9 and convergence_history[-1] < 1e-3:
-                window_move = movement_history[-10:]
-                # Scale the rolling population-movement estimate into the
-                # generation axis used by the U-shaped Gaussian (Eq. 50).
-                sigma = max(1.0/max(generations, 1),
-                            float(np.std(window_move)) if len(window_move)>1 else 0.1/max(generations,1))
+        if gen % 2 == 0 and not sigma_adapted:
+            if pnd > 0.9 and roc_current < 1e-3:
+                sigma = float(np.floor(abs((generations/2.0)-gen)/3.0))
                 sigma_adapted = True
+        elite = X[int(np.argmin(np.sum(obj, axis=1)))].copy()
+        eta_history.append(float(eta)); beta_history.append(float(beta))
+        window_relaxation_history.append(float(window_relaxation))
         previous_X = X.copy()
         sigma_history.append(float(sigma))
         completed_generations = gen
@@ -616,7 +705,8 @@ def run_dsde(instance, population_size=24, generations=20, seed=None,
                     egecs_local_front=egecs_result["local_front"],
                     egecs_candidates=egecs_result["candidates_generated"],
                     egecs_granular_candidates=egecs_result["granular_candidates"],
-                    egecs_chain_candidates=egecs_result["ejection_chain_candidates"])
+                    egecs_chain_candidates=egecs_result["ejection_chain_candidates"],
+                    objective_upper=objective_upper)
         _notify(on_event, "generation", gen, fe, budget, hv, cv, obj, results,
                 archive, eps, radius, instance, early_stopped=False,
                 stop_reason=None, generation_budget=generations,
@@ -628,7 +718,8 @@ def run_dsde(instance, population_size=24, generations=20, seed=None,
                 egecs_local_front=egecs_result["local_front"],
                 egecs_candidates=egecs_result["candidates_generated"],
                 egecs_granular_candidates=egecs_result["granular_candidates"],
-                egecs_chain_candidates=egecs_result["ejection_chain_candidates"])
+                egecs_chain_candidates=egecs_result["ejection_chain_candidates"],
+                objective_upper=objective_upper)
     archive_results = [entry["result"] for entry in archive]
     feasible = [r for r in results if r["CV"] == 0.0]
     if not feasible: feasible = archive_results.copy()
@@ -640,6 +731,9 @@ def run_dsde(instance, population_size=24, generations=20, seed=None,
             "reference": np.asarray([1.0, 1.0]),
             "objective_normalization_upper": objective_upper,
             "sigma_history": sigma_history, "niche_radius_history": radius_history,
+            "eta_history": eta_history, "beta_history": beta_history,
+            "window_relaxation_history": window_relaxation_history,
+            "decision_dimension": dim,
             "FE": fe, "generations": completed_generations,
             "runtime_seconds": perf_counter() - started, "stopped_early": stopped_early,
             "egecs_local_search_stops": local_search_stops,

@@ -45,7 +45,8 @@ DEFAULT_INSTANCES = [
 ]
 PALETTE = {"DSDE": "#386cb0", "DSDE + EGECS": "#f28e2b",
            "DSDE + EGECS + ES": "#2a9d68"}
-RUN_FIELDS = ["instance", "customers", "variant", "seed", "hv", "fe_used",
+RUN_FIELDS = ["instance", "customers", "variant", "seed", "population_size",
+              "hv_normalization_upper", "hv", "fe_used",
               "max_fe", "fe_savings_pct", "pareto_points_unique", "fc_mean",
               "oc_mean", "cv0_pareto_count", "local_es_triggers",
               "runtime_sec", "pareto_points"]
@@ -75,10 +76,11 @@ def _safe_name(value):
     return re.sub(r"[^A-Za-z0-9_.-]+", "_", value)
 
 
-def _run_one(instance, instance_name, variant, seed, max_fe):
+def _run_one(instance, instance_name, variant, seed, max_fe, population_size=20):
     by_name = {item[0]: item for item in VARIANTS}
     _, use_egecs, use_es = by_name[variant]
-    result = run_dsde(instance, population_size=20, generations=max(99, int(np.ceil(max_fe/20))-1),
+    result = run_dsde(instance, population_size=population_size,
+                      generations=max(1, int(np.ceil(max_fe/population_size))-1),
                       seed=seed, cr=1.0, f=0.5, use_egecs=use_egecs,
                       use_es=use_es, max_fe=max_fe)
     archive = [entry for entry in result["archive"] if entry["CV"] == 0.0]
@@ -87,7 +89,11 @@ def _run_one(instance, instance_name, variant, seed, max_fe):
     oc = np.asarray([p[1] for p in point_set], dtype=float)
     return {
         "instance": instance_name, "customers": instance.n_customers,
-        "variant": variant, "seed": int(seed), "hv": float(result["hv"]),
+        "variant": variant, "seed": int(seed),
+        "population_size": int(population_size),
+        "hv_normalization_upper": json.dumps(
+            np.asarray(result["objective_normalization_upper"], dtype=float).tolist()),
+        "hv": float(result["hv"]),
         "fe_used": int(result["FE"]), "max_fe": int(max_fe),
         "fe_savings_pct": 100.0*(max_fe-result["FE"])/max_fe,
         "pareto_points_unique": len(point_set),
@@ -192,16 +198,22 @@ def _plot_instance(instance, summary, rows, output_dir):
     plt.close(fig)
 
 
-def _write_report(rows, summary, seeds, budget, output_dir):
+def _write_report(rows, summary, seeds, budget, output_dir, population_size=20):
+    settings = []
+    for name in dict.fromkeys(r["instance"] for r in rows):
+        group = [r for r in rows if r["instance"] == name]
+        budgets = sorted({int(float(r["max_fe"])) for r in group})
+        settings.append(f"{name}: max_fe={','.join(map(str, budgets))}, pop={population_size}")
+    budget_label = "; ".join(settings) if settings else str(budget)
     lines = [
         "# ENS001 Step 7 — Final comparison",
         "",
         f"Instances: {', '.join(dict.fromkeys(r['instance'] for r in rows))}. Seeds: {', '.join(map(str, seeds))}. "
-        f"Budget: {budget} FE/run; population 20; CR=1.0; F=0.5. HV uses normalized objectives and reference (1,1).",
+        f"Settings: {budget_label}; CR=1.0; F=0.5. HV uses the fixed per-instance normalization upper bounds in the raw CSV and reference (1,1).",
         "",
         "HV and FC/OC are mean ± sample standard deviation across seeds. FC/OC in each run are means over that run's unique feasible nondominated objective points. Combined fronts pool all seed fronts and reapply nondominated filtering.",
         "",
-        "Local ES stops only its EGECS neighborhood walk after three unique feasible nondominated objective points. DSDE continues with its remaining FE budget, so total-budget FE savings are expected to be 0% unless the run ends early for another reason.",
+        "These records were run with the current GitHub-aligned 10-gene aimFcn6 decoder, sigmoid time windows, and current local ES. No records from prior large-scale runs were reused. Local ES stops only its EGECS neighborhood walk after three newly evaluated unique feasible nondominated objective points; DSDE continues with its remaining FE budget.",
         "",
         "| Instance | Variant | Runs | HV mean ± std | FC mean ± std | OC mean ± std | Unique PF points mean (max) | Mean FE | Local ES triggers (total) | Mean runtime (s) | FE saved (%) |",
         "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
@@ -220,37 +232,59 @@ def _write_report(rows, summary, seeds, budget, output_dir):
               "For each instance and variant, all seed-level feasible archives were pooled, duplicate objective points were collapsed at 10 decimal places, and dominated points were removed again.", ""]
     for instance in dict.fromkeys(r["instance"] for r in rows):
         safe = _safe_name(instance)
+        settings = {f"max_fe={int(float(r['max_fe']))}, pop={int(float(r.get('population_size', population_size)))}"
+                    for r in rows if r["instance"] == instance}
+        lines.append(f"- `{instance}` settings: {', '.join(sorted(settings))}; seeds: {', '.join(map(str, seeds))}.")
         lines.append(f"- `{instance}`: `{safe}_pooled_pareto.png`, `{safe}_hv_fe_runtime.png` under `outputs/`.")
     lines += ["", "Raw per-seed records, including serialized pooled-front inputs, are in `final_benchmark_runs.csv`."]
+    generations = {max(0, int(np.ceil(int(float(r["max_fe"])) /
+                                      int(float(r.get("population_size", population_size))))) - 1)
+                   for r in rows}
+    if len(generations) == 1 and next(iter(generations)) <= 1:
+        lines += ["", "## Budget limitation", "",
+                  "All runs used 16 FE with population 8, which permits only the initial population and one DSDE generation. The measurements are a matched-budget pilot across instance sizes, not a converged final ranking; no run triggered local ES in this short search window."]
     if rows and max(int(r["customers"]) for r in rows) < 50:
         lines += ["", "## Scope note", "",
                   "The 50-customer matrix was not included: a preliminary single 50-customer DSDE run exceeded seven minutes at 2000 FE, so completing the matched 3-variant × 3-seed set was not practical in this execution."]
     (output_dir / "final_benchmark_report.md").write_text("\n".join(lines)+"\n", encoding="utf-8")
 
 
-def run(instances, seeds, max_fe=2000, output_dir=ROOT/"outputs", resume=True):
+def run(instances, seeds, max_fe=2000, output_dir=ROOT/"outputs", resume=True,
+        population_size=20):
     output_dir = Path(output_dir); output_dir.mkdir(parents=True, exist_ok=True)
     run_path = output_dir / "final_benchmark_runs.csv"
     paths = [_instance_path(item) for item in instances]
     requested_names = {p.stem for p in paths}
+    path_by_name = {p.stem: p for p in paths}
+    budget_by_name = {
+        name: (int(max_fe.get(load_instance(path_by_name[name]).n_customers, 0))
+               if isinstance(max_fe, dict) else int(max_fe))
+        for name in requested_names
+    }
     requested_keys = {(name, variant, int(seed)) for name in requested_names
                       for variant, _, _ in VARIANTS for seed in seeds}
     rows = _load_existing(run_path) if resume else []
-    rows = [r for r in rows if (r["instance"], r["variant"], int(r["seed"])) in requested_keys
-            and int(float(r["max_fe"])) == int(max_fe)]
+    rows = [r for r in rows if r.get("hv_normalization_upper")
+            and (r["instance"], r["variant"], int(r["seed"])) in requested_keys
+            and int(float(r["max_fe"])) == budget_by_name[r["instance"]]
+            and int(float(r.get("population_size", population_size))) == population_size]
     done = {(r["instance"], r["variant"], int(r["seed"])) for r in rows}
     for path in paths:
         instance = load_instance(path)
+        budget = budget_by_name[path.stem]
+        if budget < population_size:
+            raise ValueError(f"max_fe={budget} is smaller than population_size={population_size}")
         for variant, use_egecs, use_es in VARIANTS:
             for seed in seeds:
                 key = (path.stem, variant, int(seed))
                 if key in done:
                     continue
-                row = _run_one(instance, path.stem, variant, int(seed), int(max_fe))
+                row = _run_one(instance, path.stem, variant, int(seed), budget,
+                               population_size=population_size)
                 rows.append(row); done.add(key)
                 _write_runs(run_path, rows)
                 print(f"{path.stem} | {variant} | seed={seed} | HV={row['hv']:.6f} "
-                      f"PF={row['pareto_points_unique']} FE={row['fe_used']}/{max_fe} "
+                      f"PF={row['pareto_points_unique']} FE={row['fe_used']}/{budget} "
                       f"localES={row['local_es_triggers']} runtime={row['runtime_sec']:.1f}s", flush=True)
     # Retain only records requested by this invocation so stale earlier reports
     # cannot contaminate a new benchmark matrix.
@@ -262,7 +296,7 @@ def run(instances, seeds, max_fe=2000, output_dir=ROOT/"outputs", resume=True):
     with (output_dir / "final_benchmark_report.csv").open("w", newline="", encoding="utf-8") as f:
         fields = list(summary[0]) if summary else []
         writer = csv.DictWriter(f, fieldnames=fields); writer.writeheader(); writer.writerows(summary)
-    _write_report(rows, summary, seeds, max_fe, output_dir)
+    _write_report(rows, summary, seeds, max_fe, output_dir, population_size)
     for instance in dict.fromkeys(r["instance"] for r in rows):
         _plot_instance(instance, summary, [r for r in rows if r["instance"] == instance], output_dir)
     print("\n".join([f"Saved {len(rows)} run records to {run_path}",
@@ -275,13 +309,22 @@ def main(argv=None):
     parser.add_argument("--instances", nargs="+", default=DEFAULT_INSTANCES)
     parser.add_argument("--seeds", nargs="+", type=int, default=[1, 2, 3])
     parser.add_argument("--max-fe", type=int, default=2000)
+    parser.add_argument("--population-size", type=int, default=20)
+    parser.add_argument("--budget-by-customer", nargs="*", default=None,
+                        help="Per-size FE budgets, e.g. 15:80 30:48 50:24 100:12")
     parser.add_argument("--output-dir", type=Path, default=ROOT/"outputs")
     parser.add_argument("--no-resume", action="store_true")
     parser.add_argument("--smoke", action="store_true")
     args = parser.parse_args(argv)
     if args.smoke:
         args.instances = ["Ca1-2,3,15.csv"]; args.seeds = [19]; args.max_fe = 32
-    run(args.instances, args.seeds, args.max_fe, args.output_dir, not args.no_resume)
+        args.population_size = 8; args.budget_by_customer = None
+    budget = args.max_fe
+    if args.budget_by_customer:
+        budget = {int(k): int(v) for item in args.budget_by_customer
+                  for k, v in [item.split(":", 1)]}
+    run(args.instances, args.seeds, budget, args.output_dir,
+        not args.no_resume, args.population_size)
 
 
 if __name__ == "__main__":

@@ -50,6 +50,23 @@ def test_pareto_es_counts_three_unique_feasible_nondominated_objectives():
     assert not es.should_stop(alternatives[:2])
 
 
+def test_pareto_es_does_not_count_existing_elite_alternatives():
+    es = ParetoEarlyStopping(min_alternatives=3)
+    existing_elites = [
+        {"f1": 1.0, "f2": 3.0, "CV": 0.0},
+        {"f1": 2.0, "f2": 2.0, "CV": 0.0},
+        {"f1": 3.0, "f2": 1.0, "CV": 0.0},
+    ]
+    new_candidates = [
+        {"f1": 4.0, "f2": 2.0, "CV": 0.0},
+        {"f1": 5.0, "f2": 1.0, "CV": 0.0},
+    ]
+    # EGECS passes generated candidates only, so the seed elites are excluded.
+    assert len(feasible_nondominated_points(existing_elites)) == 3
+    assert len(feasible_nondominated_points(new_candidates)) == 2
+    assert not es.should_stop(new_candidates)
+
+
 def test_egecs_uses_granular_ejection_chain_and_canonical_evaluations(monkeypatch):
     instance = load_instance(INSTANCE)
     routes = [[0, 1, 2], [3, 4, 5], [6, 7]]
@@ -57,6 +74,10 @@ def test_egecs_uses_granular_ejection_chain_and_canonical_evaluations(monkeypatc
     orders = list(_ejection_orders(routes, granular, max_depth=3))
     assert orders
     assert all(sorted(order) == list(range(8)) for order in orders)
+    # The first ejection must also be granular: no neighborhood links means
+    # no chain, even when three separate routes could physically exchange.
+    assert list(_ejection_orders([[0], [1], [2]], {0: [], 1: [], 2: []})) == []
+    assert _ejection_orders([[0], [1], [2]], {0: [1], 1: [2], 2: [0]})
 
     baseline = run_dsde(instance, population_size=8, generations=1, seed=29,
                         use_egecs=False, use_es=False)
@@ -64,6 +85,13 @@ def test_egecs_uses_granular_ejection_chain_and_canonical_evaluations(monkeypatc
     generated = generate_neighbors(archive, instance, np.random.default_rng(41),
                                    max_evaluations=8, use_es=True)
     assert generated["evaluations"] == len(generated["candidates"]) <= 8
+    assert all(candidate["x"].shape == (10,) for candidate in generated["candidates"])
+    assert all(candidate["candidate_routes"] != candidate["parent_routes"]
+               for candidate in generated["candidates"])
+    chain_candidates = [c for c in generated["candidates"]
+                        if c["kind"] == "ejection_chain"]
+    assert chain_candidates
+    assert all(c["candidate_routes"] != c["parent_routes"] for c in chain_candidates)
     base_routes = tuple(tuple(r) for r in archive[0]["result"]["routes"]["drone_routes"])
     for candidate in generated["candidates"]:
         assert candidate["result"]["CV"] >= 0.0
@@ -79,8 +107,12 @@ def test_egecs_uses_granular_ejection_chain_and_canonical_evaluations(monkeypatc
         f1, f2 = next(fake_points)
         return {"f1": f1, "f2": f2, "CV": 0.0}
     monkeypatch.setattr(egecs_module, "evaluate", fake_evaluate)
-    stopped = generate_neighbors(archive, instance, np.random.default_rng(41),
+    seeded_elite = dict(archive[0], obj=np.array([0.5, 10.0]),
+                        result={"f1": 0.5, "f2": 10.0, "CV": 0.0})
+    stopped = generate_neighbors([seeded_elite], instance, np.random.default_rng(41),
                                 max_evaluations=8, use_es=True)
     assert stopped["stopped_early"]
-    assert stopped["evaluations"] <= 3
+    # The elite plus the first two generated points already form a three
+    # point front, but ES waits for the third newly evaluated point.
+    assert stopped["evaluations"] == 3
     assert len(stopped["local_front"]) >= 3

@@ -26,3 +26,5 @@ def test_pure_dsde_run_returns_feasible_multi_stop_solutions_and_hv(filename, n_
                for p in result["feasible"])
     assert any(any(len(route) > 2 for route in p["routes"]["drone_routes"])
                for p in result["feasible"])
+    assert result["decision_dimension"] == 10
+    assert all(solution["x"].shape == (10,) for solution in result["archive_solutions"])

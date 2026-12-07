@@ -4,6 +4,7 @@ from dataclasses import replace
 import numpy as np
 
 from problem import Instance, decode, evaluate, evaluate_routes
+from problem.evaluation import POWER_C
 
 
 def _known_instance():
@@ -116,14 +117,47 @@ def test_article_objectives_and_battery_constraint_coefficients():
     result = evaluate_routes([[0, 2, 3, 4, 0]], instance)
     expected_f1 = (len(result["routes"]["truck_tours"])*instance.truck_cost
                    + len(result["routes"]["drone_routes"])*instance.drone_cost)
-    expected_f2 = (result["truck_distance"]*0.01286
-                   + result["drone_energy"]*0.0001)
+    expected_f2 = (result["truck_distance"]*0.1286
+                   + result["drone_energy"]*0.001)
     assert result["f1"] == expected_f1
     assert np.isclose(result["f2"], expected_f2)
-    assert instance.truck_distance_cost == 0.01286
-    assert instance.drone_energy_cost == 0.0001
+    assert instance.truck_distance_cost == 0.1286
+    assert instance.drone_energy_cost == 0.001
 
     low_battery = replace(instance, battery=0.01)
     violated = evaluate_routes([[0, 2, 3, 4, 0]], low_battery)
     assert violated["constraints"]["battery"] > 0.0
     assert violated["CV"] > 0.0
+
+
+def test_matlab_five_minute_delivery_prep_delays_launch_not_energy():
+    instance = _known_instance()
+    windows = instance.windows.copy()
+    windows[:, 0] = 0.0
+    instance = replace(instance, windows=windows)
+    result = evaluate_routes([[0, 2, 3, 4, 0]], instance)
+    route = result["drone_route_details"][0]
+
+    # Truck reaches S0 at 4 min, sigma is 7 min, and two outbound delivery
+    # parcels take 5 min each to prepare before the drone launches.
+    assert result["routes"]["satellite_ready"][0] == 11.0
+    assert route["departure_time"] == 21.0
+    first_leg = route["legs"][0]
+    expected_energy = (POWER_C*(5.0+3.0)**1.5
+                       * (first_leg["distance"]/instance.drone_speed))
+    assert first_leg["wait"] == 0.0
+    assert np.isclose(first_leg["energy"], expected_energy)
+    assert result["CV"] == 0.0
+
+    # With a late first-customer deadline, the ten minutes of parcel prep
+    # increase time-window violation by exactly ten minutes. They are not
+    # directly charged as drone energy while the vehicle is on the ground.
+    tight_windows = windows.copy()
+    tight_windows[0, 1] = 10.0
+    with_prep = evaluate_routes([[0, 2, 3, 4, 0]], replace(instance, windows=tight_windows))
+    without_prep = evaluate_routes(
+        [[0, 2, 3, 4, 0]],
+        replace(instance, windows=tight_windows, satellite_load_time=0.0))
+    assert with_prep["constraints"]["time_window"] == 17.0
+    assert without_prep["constraints"]["time_window"] == 7.0
+    assert np.isclose(with_prep["drone_energy"], without_prep["drone_energy"])

@@ -29,13 +29,15 @@ def test_live_job_writes_generation_and_route_events(tmp_path):
     assert generations and any(event["event"] == "egecs" for event in records)
     required = {"generation", "fe_used", "max_fe", "hv", "cv_zero_count",
                 "epsilon", "nr", "pareto_front", "early_stopped", "stop_reason",
-                "nodes", "best_route"}
+                "nodes", "best_route", "hv_normalization_upper", "hv_reference"}
     assert required <= generations[-1].keys()
     assert generations[-1]["nodes"]
     assert generations[-1]["variant"] == "DSDE + EGECS"
     assert generations[-1]["seed"] == 23
     assert generations[-1]["use_egecs"] is True
     assert generations[-1]["use_es"] is False
+    assert generations[-1]["hv_reference"] == [1.0, 1.0]
+    assert len(generations[-1]["hv_normalization_upper"]) == 2
     assert generations[-1]["best_route"]["truck_edges"]
     assert generations[-1]["best_route"]["drone_edges"]
     assert generations[-1]["drone_paths"] == generations[-1]["best_route"]["drone_paths"]
